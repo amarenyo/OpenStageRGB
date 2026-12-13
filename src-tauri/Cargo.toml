@@ -1,0 +1,43 @@
+[package]
+name = "openstagergb"
+version = "0.2.0"
+description = "Low-latency multi-protocol concert lighting console, audio-reactive show engine, and multi-monitor D3D11 live wallpaper"
+authors = ["OpenStageRGB Contributors"]
+edition = "2021"
+
+[lib]
+name = "openstagergb_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "openstagergb"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+symphonia = { version = "0.5", features = ["mp3", "flac", "wav", "ogg", "vorbis", "isomp4", "aac", "pcm"] }
+rodio = { version = "0.19", default-features = false, features = ["symphonia-all"] }
+cpal = "0.15"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Media_Control",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
+] }
