@@ -1,0 +1,879 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OpenStageRGB</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- First-Run Companion Setup Modal (OpenRGB & PawnIO) -->
+  <div id="setupModal" class="setup-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="setupModalTitle">
+    <div class="setup-modal">
+      <div class="setup-head">
+        <div>
+          <span class="setup-eyebrow">ERSTSTART &bull; PC-RGB SETUP</span>
+          <h2 id="setupModalTitle">Willkommen bei OpenStageRGB</h2>
+          <p class="setup-sub">
+            Für PC-Hardware (Tastatur, Maus, RAM, Mainboard-Header &amp; Lüfter) nutzt OpenStageRGB das Open-Source-Tool <strong>OpenRGB</strong> sowie den signierten <strong>PawnIO</strong>-Treiber. Beide lassen sich hier mit einem Klick installieren — oder jederzeit überspringen.
+          </p>
+        </div>
+      </div>
+
+      <div class="setup-cards">
+        <div class="setup-card">
+          <div class="setup-card-head">
+            <span class="setup-card-title">1. OpenRGB</span>
+            <span id="setupOpenRgbBadge" class="setup-badge">Prüfe...</span>
+          </div>
+          <p class="setup-card-desc">
+            Steuert Mainboard-ARGB/RGB-Header, Tastatur, Maus, GPU &amp; RAM über den lokalen SDK-Server (Port 6742).
+          </p>
+          <div class="setup-card-actions">
+            <button id="setupInstallOpenRgbBtn" class="btn btn-primary btn-sm">OpenRGB installieren</button>
+            <button id="setupLinkOpenRgbBtn" class="btn btn-secondary btn-sm">openrgb.org</button>
+          </div>
+        </div>
+
+        <div class="setup-card">
+          <div class="setup-card-head">
+            <span class="setup-card-title">2. PawnIO Treiber</span>
+            <span id="setupPawnIoBadge" class="setup-badge">Prüfe...</span>
+          </div>
+          <p class="setup-card-desc">
+            Moderner, signierter Windows-SMBus-Treiber, den aktuelle OpenRGB-Versionen für RAM-RGB-Erkennung benötigen.
+          </p>
+          <div class="setup-card-actions">
+            <button id="setupInstallPawnIoBtn" class="btn btn-primary btn-sm">PawnIO installieren</button>
+            <button id="setupLinkPawnIoBtn" class="btn btn-secondary btn-sm">GitHub Releases</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="tip-box setup-tip">
+        <strong>Kurz-Tipp nach der Installation:</strong> Starte OpenRGB einmal als Administrator (damit RAM erkannt wird) und aktiviere dort unter <em>SDK Server &rarr; Start Server</em>. Danach findest du alle PC-Zonen unter <strong>BÜHNE &amp; GERÄTE &rarr; OpenRGB Scan</strong>.
+      </div>
+
+      <div id="setupStatusBox" class="setup-status hidden"></div>
+
+      <div class="setup-footer">
+        <button id="setupSkipBtn" class="btn btn-secondary btn-sm">Später / Überspringen</button>
+        <button id="setupDoneBtn" class="btn btn-success btn-sm">Fertig &mdash; Loslegen</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Drag & Drop Overlay -->
+  <div id="dropOverlay" class="drop-overlay hidden">
+    <div class="drop-box">
+      <div class="drop-title">MP3 / FLAC / WAV hier ablegen</div>
+      <div class="drop-sub">Audio wird analysiert (3-Band-Waveform + Drop-Erkennung) und als Show angelegt</div>
+    </div>
+  </div>
+
+  <div class="app-shell">
+    <!-- Top Connection & Now-Playing Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot" id="statusDot"></span>
+        <div>
+          <h1>OPENSTAGERGB</h1>
+          <p class="subtitle">Concert Busking &bull; Timecode Studio &bull; Multi-Protocol RGB</p>
+        </div>
+      </div>
+
+      <!-- Mode Switcher -->
+      <nav class="tab-switcher" role="tablist">
+        <button class="tab-btn active" data-tab="live" id="tabLive">LIVE KONSOLE</button>
+        <button class="tab-btn" data-tab="auto" id="tabAuto">AUTO-SHOW</button>
+        <button class="tab-btn" data-tab="timeline" id="tabTimeline">TIMELINE &amp; SHOWS</button>
+        <button class="tab-btn" data-tab="stage" id="tabStage">BÜHNE &amp; GERÄTE</button>
+      </nav>
+
+      <!-- Connection Controls -->
+      <div class="connection-bar">
+        <button id="quickWpBtn" class="btn btn-wp btn-sm" title="Dynamisches Multi-Monitor Live-Wallpaper umschalten">WP: AUS</button>
+        <button id="quickAutoBtn" class="btn btn-auto btn-sm" title="Automatischen Beat- & Drop-Modus umschalten (Taste M)">AUTO: AUS</button>
+        <div class="ip-group">
+          <label for="ipInput">Strip IP</label>
+          <input id="ipInput" type="text" value="192.168.1.100" placeholder="192.168.1.100" spellcheck="false" />
+        </div>
+        <button id="scanBtn" class="btn btn-secondary btn-sm" title="Govee-Geräte im LAN suchen">LAN Scan</button>
+        <button id="connectBtn" class="btn btn-primary btn-sm">Verbinden</button>
+      </div>
+    </header>
+
+    <!-- Discovered devices drawer -->
+    <div id="discoveredBar" class="discovered-bar hidden"></div>
+
+    <!-- Now Playing / YT Music GSMTC Auto-Sync Strip -->
+    <section class="media-bar">
+      <div class="media-left">
+        <span class="media-badge" id="mediaBadge">IDLE</span>
+        <div class="media-text">
+          <span id="mediaTrack" class="media-track">Kein Hintergrund-Song erkannt (YT Music / Chrome / Spotify)</span>
+          <span id="mediaMatch" class="media-match"></span>
+        </div>
+      </div>
+      <div class="media-right">
+        <div class="offset-group" title="YT-Music Sync-Offset (Tasten [ und ])">
+          <span class="offset-label">YT Sync</span>
+          <button id="offsetMinusBtn" class="btn btn-secondary btn-xs">-50ms</button>
+          <span id="offsetVal" class="offset-val">0 ms</span>
+          <button id="offsetPlusBtn" class="btn btn-secondary btn-xs">+50ms</button>
+        </div>
+        <select id="gsmtcFallbackSelect" class="select-sm" title="Verhalten bei Pause / unbekanntem Song">
+          <option value="keep-scene">Fallback: Szene halten</option>
+          <option value="blackout">Fallback: Blackout</option>
+        </select>
+        <label class="inline-toggle" title="Automatisch Shows starten, wenn der Song in YT Music / Chrome läuft">
+          <input id="gsmtcToggle" type="checkbox" checked />
+          <span>YT Auto-Sync</span>
+        </label>
+      </div>
+    </section>
+
+    <!-- Live Strip Visualizer + Telemetry -->
+    <section class="stage-panel">
+      <div class="stage-header">
+        <span class="section-label">LIVE OUTPUT PREVIEW</span>
+        <div class="telemetry">
+          <span class="metric"><strong>Quelle:</strong> <span id="statSource">live</span></span>
+          <span class="metric"><strong>PPS:</strong> <span id="statPps">0.0</span></span>
+          <span class="metric"><strong>Bandbreite:</strong> <span id="statBw">0.00</span> KB/s</span>
+          <span class="metric"><strong>Paket:</strong> <span id="statBytes">0</span> B</span>
+          <span class="metric"><strong>Render:</strong> <span id="statRender">0</span> &micro;s</span>
+          <span class="metric"><strong>Idle gespart:</strong> <span id="statSkipped">0</span></span>
+        </div>
+      </div>
+      <div class="strip-housing">
+        <div id="stripVisualizer" class="strip-visualizer"></div>
+      </div>
+    </section>
+
+    <!-- TAB 1: LIVE BUSKING CONSOLE -->
+    <main id="viewLive" class="console-grid">
+      <div class="console-left">
+        <section class="panel">
+          <div class="panel-header">
+            <span class="section-label">LIVE BUSKING PADS</span>
+            <span class="hint">Tastatur halten / antippen &bull; Shift+B = Blackout einrasten &bull; P = Play/Pause</span>
+          </div>
+
+          <div class="pad-grid">
+            <button class="pad pad-wide pad-impact" data-cue="flash" data-key="Space">
+              <kbd>SPACE</kbd>
+              <span class="pad-title">BLINDER FLASH</span>
+              <span class="pad-desc">Sofort-Blitz + Decay</span>
+            </button>
+
+            <button class="pad pad-impact" data-cue="drop" data-key="KeyF">
+              <kbd>F</kbd>
+              <span class="pad-title">CENTER DROP</span>
+              <span class="pad-desc">Druckwelle Mitte &rarr; Außen</span>
+            </button>
+
+            <button class="pad pad-strobe" data-cue="strobe" data-key="KeyS">
+              <kbd>S</kbd>
+              <span class="pad-title">STROBE</span>
+              <span class="pad-desc">Halten (Wi-Fi-sicher)</span>
+            </button>
+
+            <button class="pad pad-blackout" data-cue="blackout" data-key="KeyB" id="blackoutPad">
+              <kbd>B</kbd>
+              <span class="pad-title">BLACKOUT</span>
+              <span class="pad-desc">Halten / Shift+B Latch</span>
+            </button>
+
+            <button class="pad pad-motion" data-cue="left-hit" data-key="KeyA">
+              <kbd>A</kbd>
+              <span class="pad-title">LEFT HIT</span>
+              <span class="pad-desc">Linke Hälfte (Kick)</span>
+            </button>
+
+            <button class="pad pad-motion" data-cue="right-hit" data-key="KeyD">
+              <kbd>D</kbd>
+              <span class="pad-title">RIGHT HIT</span>
+              <span class="pad-desc">Rechte Hälfte (Snare)</span>
+            </button>
+
+            <button class="pad pad-tension" data-cue="buildup" data-key="KeyW">
+              <kbd>W</kbd>
+              <span class="pad-title">BUILD-UP</span>
+              <span class="pad-desc">Halten: zieht zur Mitte</span>
+            </button>
+
+            <button class="pad pad-sweep" data-cue="sweep-left" data-key="KeyQ">
+              <kbd>Q</kbd>
+              <span class="pad-title">SWEEP &larr;</span>
+              <span class="pad-desc">Laser Rechts &rarr; Links</span>
+            </button>
+
+            <button class="pad pad-sweep" data-cue="sweep-right" data-key="KeyE">
+              <kbd>E</kbd>
+              <span class="pad-title">SWEEP &rarr;</span>
+              <span class="pad-desc">Laser Links &rarr; Rechts</span>
+            </button>
+
+            <button class="pad pad-glitch" data-cue="glitch" data-key="KeyR">
+              <kbd>R</kbd>
+              <span class="pad-title">GLITCH SPARKS</span>
+              <span class="pad-desc">Halten: Funken-Zonen</span>
+            </button>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-header">
+            <span class="section-label">BASIS-SZENEN &amp; FARBPALETTEN</span>
+            <span class="hint">Tasten 0&ndash;6 für Szenen &bull; C für Farbwechsel</span>
+          </div>
+
+          <div class="scene-row" id="sceneRow">
+            <button class="scene-btn" data-scene="off"><kbd>0</kbd> Aus</button>
+            <button class="scene-btn active" data-scene="wave"><kbd>1</kbd> Wave</button>
+            <button class="scene-btn" data-scene="pulse"><kbd>2</kbd> Pulse</button>
+            <button class="scene-btn" data-scene="laser"><kbd>3</kbd> Laser</button>
+            <button class="scene-btn" data-scene="horizon"><kbd>4</kbd> Horizon</button>
+            <button class="scene-btn" data-scene="chase"><kbd>5</kbd> Chase</button>
+            <button class="scene-btn" data-scene="wash"><kbd>6</kbd> Wash</button>
+          </div>
+
+          <div class="palette-row">
+            <div id="paletteList" class="palette-list"></div>
+            <button id="cyclePaletteBtn" class="btn btn-secondary btn-sm"><kbd>C</kbd> Nächste Palette</button>
+          </div>
+        </section>
+      </div>
+
+      <aside class="console-right panel">
+        <div class="panel-header">
+          <span class="section-label">STRIP &amp; BANDBREITE</span>
+        </div>
+
+        <div class="control-block">
+          <div class="control-label">
+            <label for="dimmerSlider">Master Dimmer</label>
+            <span id="dimmerVal">100%</span>
+          </div>
+          <input id="dimmerSlider" type="range" min="0" max="100" value="100" />
+        </div>
+
+        <div class="control-block">
+          <div class="control-label">
+            <label for="zoneSlider">Zonen (RGBIC)</label>
+            <span id="zoneVal">10</span>
+          </div>
+          <input id="zoneSlider" type="range" min="1" max="30" value="10" />
+        </div>
+
+        <div class="control-block">
+          <div class="control-label">
+            <label for="fpsSlider">Target FPS (Wi-Fi Limit)</label>
+            <span id="fpsVal">35 FPS</span>
+          </div>
+          <input id="fpsSlider" type="range" min="10" max="60" value="35" />
+          <p class="control-note">Empfohlen: 30&ndash;40 FPS für Govee 2.4 GHz Wi-Fi ohne Bufferbloat.</p>
+        </div>
+
+        <div class="control-block">
+          <div class="control-label">
+            <label for="gapSlider">Min. Paket-Abstand</label>
+            <span id="gapVal">18 ms</span>
+          </div>
+          <input id="gapSlider" type="range" min="4" max="60" value="18" />
+          <p class="control-note">Live-Tasten wecken sofort auf, überschreiten dieses Limit aber nie.</p>
+        </div>
+
+        <div class="control-block">
+          <div class="control-label">
+            <label for="strobeSlider">Strobe-Rate</label>
+            <span id="strobeVal">12 Hz</span>
+          </div>
+          <input id="strobeSlider" type="range" min="4" max="20" step="1" value="12" />
+          <p class="control-note">Automatisch auf &le; 45% der FPS begrenzt (kein Flackern).</p>
+        </div>
+
+        <div class="control-block toggle-row">
+          <div>
+            <label for="blendToggle">Segment-Blending (0x01)</label>
+            <p class="control-note">Aus = scharfe Zonen-Kanten (Konzert-Look)</p>
+          </div>
+          <input id="blendToggle" type="checkbox" />
+        </div>
+
+        <div class="tip-box">
+          <strong>LAN-Hinweis:</strong> Falls dein Streifen gleichzeitig von einer anderen RGB-App über LAN gesteuert wird, trenne ihn dort kurz, damit sich die UDP-Pakete nicht gegenseitig überschreiben.
+        </div>
+      </aside>
+    </main>
+
+    <!-- TAB 2: AUTO-SHOW (REAL-TIME BEAT & DROP ANALYZER) -->
+    <main id="viewAuto" class="auto-grid hidden">
+      <div class="auto-left">
+        <section class="panel auto-phase-panel">
+          <div class="panel-header">
+            <span class="section-label">LIVE AUDIO-ANALYSE (WASAPI LOOPBACK)</span>
+            <span id="autoDeviceLabel" class="hint">Audio-Capture inaktiv</span>
+          </div>
+
+          <div class="phase-hero" id="phaseHero">
+            <div class="phase-left">
+              <span class="phase-caption">ERKANNTE SONG-PHASE</span>
+              <div id="autoPhaseText" class="phase-name">SILENCE</div>
+            </div>
+            <div class="phase-stats">
+              <div class="phase-stat">
+                <span class="phase-stat-label">BPM</span>
+                <span id="autoBpm" class="phase-stat-val">--</span>
+              </div>
+              <div class="phase-stat">
+                <span class="phase-stat-label">DROPS</span>
+                <span id="autoDropCount" class="phase-stat-val">0</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Live Beat Trigger LEDs -->
+          <div class="beat-leds">
+            <div class="beat-led" id="ledKick">
+              <span class="led-dot"></span>
+              <div>
+                <div class="led-title">KICK</div>
+                <div class="led-sub">35&ndash;125 Hz &bull; Center / L-R</div>
+              </div>
+            </div>
+            <div class="beat-led" id="ledSnare">
+              <span class="led-dot"></span>
+              <div>
+                <div class="led-title">SNARE</div>
+                <div class="led-sub">0.5&ndash;2.8 kHz &bull; Kanten / Flash</div>
+              </div>
+            </div>
+            <div class="beat-led" id="ledHat">
+              <span class="led-dot"></span>
+              <div>
+                <div class="led-title">HI-HAT</div>
+                <div class="led-sub">&gt; 4.5 kHz &bull; Funken-Zonen</div>
+              </div>
+            </div>
+            <div class="beat-led beat-led-drop" id="ledDrop">
+              <span class="led-dot"></span>
+              <div>
+                <div class="led-title">DROP / BUUM!</div>
+                <div class="led-sub">100% Weiß-Flash + Drop-Welle</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 4-Band Spectrum + Build-up Tension Meters -->
+          <div class="meters-grid">
+            <div class="meter-row">
+              <span class="meter-name">SUB / KICK</span>
+              <div class="meter-track"><div id="barSub" class="meter-fill fill-sub"></div></div>
+            </div>
+            <div class="meter-row">
+              <span class="meter-name">BASS / RIFF</span>
+              <div class="meter-track"><div id="barLowMid" class="meter-fill fill-lowmid"></div></div>
+            </div>
+            <div class="meter-row">
+              <span class="meter-name">SNARE / MID</span>
+              <div class="meter-track"><div id="barSnare" class="meter-fill fill-snare"></div></div>
+            </div>
+            <div class="meter-row">
+              <span class="meter-name">HI-HAT / AIR</span>
+              <div class="meter-track"><div id="barHat" class="meter-fill fill-hat"></div></div>
+            </div>
+            <div class="meter-row">
+              <span class="meter-name">BUILD-UP</span>
+              <div class="meter-track"><div id="barTension" class="meter-fill fill-tension"></div></div>
+            </div>
+          </div>
+
+          <div id="autoErrorBox" class="auto-error hidden"></div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-header">
+            <span class="section-label">SHOW-STIL</span>
+            <span class="hint">Live-Tasten (SPACE, F, S, B, A, D, W) funktionieren weiterhin direkt obendrauf</span>
+          </div>
+          <div class="style-cards" id="autoStyleCards">
+            <button class="style-card active" data-style="concert">
+              <span class="style-title">Concert (Arena)</span>
+              <span class="style-desc">Kontrastreiche Strophen, spannende Build-Ups zur Mitte, explosive Drop-Schockwellen &amp; Kick/Snare L/R-Punches.</span>
+            </button>
+            <button class="style-card" data-style="club">
+              <span class="style-title">Club / Pulse</span>
+              <span class="style-desc">Symmetrischer Bass-VU-Meter aus der Mitte, schnelle Chases, helle Snare-Kanten &amp; Drop-Wellen.</span>
+            </button>
+            <button class="style-card" data-style="ambient">
+              <span class="style-title">Ambient</span>
+              <span class="style-desc">Sanfte musikalische Wellen, warmes Bass-Atmen und dezente Hi-Hat-Funken — ganz ohne Strobes.</span>
+            </button>
+          </div>
+        </section>
+      </div>
+
+      <aside class="panel auto-right">
+        <div class="panel-header">
+          <span class="section-label">AUTO-STEUERUNG</span>
+        </div>
+
+        <button id="autoMasterBtn" class="btn btn-auto-big">AUTO-MODUS STARTEN (M)</button>
+
+        <div class="control-block">
+          <div class="control-label">
+            <label for="autoSensSlider">Beat- &amp; Drop-Empfindlichkeit</label>
+            <span id="autoSensVal">100%</span>
+          </div>
+          <input id="autoSensSlider" type="range" min="40" max="220" step="5" value="100" />
+          <p class="control-note">Höher = reagiert empfindlicher auf leisere Beats &amp; Drops. Tiefer = nur richtig harte Hits.</p>
+        </div>
+
+        <div class="control-block toggle-row">
+          <div>
+            <label for="autoColorToggle">Farbpalette bei Drops wechseln</label>
+            <p class="control-note">Jeder neue Drop startet mit frischer Konzert-Farbstimmung</p>
+          </div>
+          <input id="autoColorToggle" type="checkbox" checked />
+        </div>
+
+        <div class="control-block toggle-row">
+          <div>
+            <label for="autoStrobeToggle">Peak-Strobes im Drop</label>
+            <p class="control-note">Kurze Wi-Fi-sichere Strobe-Bursts bei massiven Kick+Snare-Peaks</p>
+          </div>
+          <input id="autoStrobeToggle" type="checkbox" checked />
+        </div>
+
+        <div class="tip-box">
+          <strong>Zusammenspiel mit Shows:</strong> Sobald ein Song mit eigener Timeline läuft (MP3/FLAC oder YT Music), hat deine programmierte Show automatisch Vorrang. Bei allen anderen Songs übernimmt der Auto-Modus nahtlos!
+        </div>
+      </aside>
+    </main>
+
+    <!-- TAB 3: TIMELINE & SHOW STUDIO -->
+    <main id="viewTimeline" class="studio-grid hidden">
+      <!-- Left: Song Library -->
+      <aside class="library-panel panel">
+        <div class="panel-header">
+          <span class="section-label">SONG-BIBLIOTHEK</span>
+        </div>
+
+        <div class="library-actions">
+          <button id="importAudioBtn" class="btn btn-primary btn-sm">+ MP3 / FLAC</button>
+          <button id="createFromYtBtn" class="btn btn-secondary btn-sm" title="Aktuell laufenden YT-Music-Song als Show anlegen">+ YT Song</button>
+        </div>
+        <p class="library-hint">Oder MP3/FLAC/WAV einfach direkt ins Fenster ziehen.</p>
+
+        <div id="showList" class="show-list"></div>
+      </aside>
+
+      <!-- Right: Timeline Editor + Transport + Inspector -->
+      <div class="studio-main">
+        <!-- Transport & Show Header -->
+        <section class="panel transport-panel">
+          <div class="transport-row">
+            <div class="transport-controls">
+              <button id="playPauseBtn" class="btn btn-primary btn-sm" title="Play / Pause (Taste P)">&#9654; Play</button>
+              <button id="stopBtn" class="btn btn-secondary btn-sm" title="Stop">&#9632;</button>
+              <button id="recBtn" class="btn btn-rec btn-sm" title="Live-Recording mit der Tastatur">&#9679; REC</button>
+              <label class="inline-toggle" title="Overdub: Neue Cues über bestehende aufnehmen">
+                <input id="overdubToggle" type="checkbox" checked />
+                <span>Overdub</span>
+              </label>
+              <button id="loopBtn" class="btn btn-secondary btn-sm" title="A/B Loop aktivieren (Shift+Drag auf Zeitachse)">Loop</button>
+            </div>
+
+            <div class="time-display">
+              <span id="timeCurrent">00:00.0</span>
+              <span class="time-sep">/</span>
+              <span id="timeDuration">00:00.0</span>
+            </div>
+
+            <div class="transport-right">
+              <div class="mini-slider">
+                <label for="volumeSlider">Vol</label>
+                <input id="volumeSlider" type="range" min="0" max="100" value="85" />
+              </div>
+              <div class="mini-slider">
+                <label for="zoomSlider">Zoom</label>
+                <input id="zoomSlider" type="range" min="1" max="16" step="0.5" value="1" />
+              </div>
+              <button id="autoDropsBtn" class="btn btn-secondary btn-sm" title="Erkannte Energie-Drops als Blackout+Drop Cues einfügen">Auto-Drops</button>
+              <button id="saveShowBtn" class="btn btn-success btn-sm" title="Show speichern (Strg+S)">Speichern</button>
+            </div>
+          </div>
+
+          <!-- Show Meta Bar -->
+          <div class="meta-row">
+            <input id="showArtistInput" class="meta-input" type="text" placeholder="Interpret (z. B. Artist)" />
+            <input id="showTitleInput" class="meta-input meta-title" type="text" placeholder="Song-Titel (z. B. Track Name)" />
+            <button id="saveMetaBtn" class="btn btn-secondary btn-xs">Tag speichern</button>
+            <span id="studioStatus" class="studio-status"></span>
+          </div>
+        </section>
+
+        <!-- Interactive Multi-Track Canvas Timeline -->
+        <section class="panel timeline-panel">
+          <div class="timeline-toolbar">
+            <span class="section-label">TIMELINE (WAVEFORM &bull; SZENEN &bull; CUES)</span>
+            <span class="hint">Klick/Ziehen = Scrub &bull; Shift+Ziehen = Loop &bull; Doppelklick auf Spur = Neuer Clip &bull; Entf = Löschen</span>
+          </div>
+          <div class="timeline-scroll" id="timelineScroll">
+            <canvas id="timelineCanvas"></canvas>
+          </div>
+        </section>
+
+        <!-- Bottom: Clip Inspector + Live Recording Key Strip -->
+        <section class="panel bottom-studio-bar">
+          <div id="clipInspector" class="clip-inspector">
+            <span class="hint">Clip anklicken zum Bearbeiten — oder <strong>● REC</strong> + <strong>Play</strong> drücken und live mit <strong>SPACE, F, S, B, A, D, W, Q, E, R, 1-6, C</strong> aufnehmen!</span>
+          </div>
+
+          <div class="mini-pad-bar">
+            <button class="mini-pad" data-cue="flash"><kbd>SPACE</kbd> Flash</button>
+            <button class="mini-pad" data-cue="drop"><kbd>F</kbd> Drop</button>
+            <button class="mini-pad" data-cue="strobe"><kbd>S</kbd> Strobe</button>
+            <button class="mini-pad" data-cue="blackout"><kbd>B</kbd> Blackout</button>
+            <button class="mini-pad" data-cue="left-hit"><kbd>A</kbd> Left</button>
+            <button class="mini-pad" data-cue="right-hit"><kbd>D</kbd> Right</button>
+            <button class="mini-pad" data-cue="buildup"><kbd>W</kbd> Build-Up</button>
+            <button class="mini-pad" data-cue="sweep-left"><kbd>Q</kbd> &larr;</button>
+            <button class="mini-pad" data-cue="sweep-right"><kbd>E</kbd> &rarr;</button>
+            <button class="mini-pad" data-cue="glitch"><kbd>R</kbd> Glitch</button>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <!-- TAB 4: MULTI-DEVICE 2D STAGE & DEVICE MANAGER -->
+    <main id="viewStage" class="stage-grid hidden">
+      <div class="stage-left">
+        <section class="panel stage-map-panel">
+          <div class="panel-header">
+            <span class="section-label">2D-RAUM-BÜHNE (DRAG &amp; DROP)</span>
+            <div class="stage-test-bar">
+              <button id="stageTestSweepBtn" class="btn btn-secondary btn-xs" title="Räumlichen Sweep von Links nach Rechts testen">Test: Sweep L&rarr;R</button>
+              <button id="stageTestDropBtn" class="btn btn-secondary btn-xs" title="Drop-Welle aus der Mitte testen">Test: Drop</button>
+              <button id="stageTestBoomBtn" class="btn btn-primary btn-xs" title="100% Weiß-Blitz auf allen Geräten zum Abgleichen des Sync-Delays">100% Weiß Sync-Test</button>
+            </div>
+          </div>
+          <div class="stage-canvas-wrap">
+            <canvas id="stageCanvas"></canvas>
+          </div>
+          <p class="control-note">
+            Ziehe Geräte im Raum an ihre echte Position. Sweeps (Q/E) &amp; Drops (F) wandern dann physisch quer durchs Zimmer.
+          </p>
+        </section>
+
+        <section class="panel stage-list-panel">
+          <div class="panel-header">
+            <span class="section-label">GERÄTE AUF DER BÜHNE</span>
+            <div class="stage-actions">
+              <button id="stageSetupModalBtn" class="btn btn-secondary btn-xs" title="OpenRGB & PawnIO Setup-Assistent öffnen">PC-RGB Setup</button>
+              <button id="stageScanGoveeBtn" class="btn btn-secondary btn-xs">Govee LAN Scan</button>
+              <button id="stageScanOpenRgbBtn" class="btn btn-secondary btn-xs" title="Sucht lokale PC-RGB-Geräte über OpenRGB SDK Server (127.0.0.1:6742)">OpenRGB Scan</button>
+              <button id="stageAddDeviceBtn" class="btn btn-primary btn-xs">+ Gerät</button>
+            </div>
+          </div>
+          <div id="stageDiscoveryBox" class="stage-discovery hidden"></div>
+          <div id="stageDeviceList" class="device-list"></div>
+        </section>
+
+        <!-- Native Multi-Monitor Windows Live Wallpaper Panel -->
+        <section class="panel wp-panel">
+          <div class="panel-header">
+            <span class="section-label">WINDOWS LIVE WALLPAPER (MULTI-MONITOR)</span>
+            <span id="wpStatusText" class="hint">Inaktiv</span>
+          </div>
+
+          <div id="wpMonitorBar" class="wp-monitor-bar"></div>
+
+          <div class="wp-styles" id="wpStyleCards">
+            <button class="wp-style-card active" data-wp-style="concert-stage">
+              <span class="wp-style-title">Concert Arena</span>
+              <span class="wp-style-desc">Laser-Beams, Nebel &amp; Drop-Ringe</span>
+            </button>
+            <button class="wp-style-card" data-wp-style="neon-horizon">
+              <span class="wp-style-title">Neon Horizon</span>
+              <span class="wp-style-desc">3D-Grid &amp; Cyber-Horizont</span>
+            </button>
+            <button class="wp-style-card" data-wp-style="aurora-ribbon">
+              <span class="wp-style-title">Aurora Ribbon</span>
+              <span class="wp-style-desc">Weiche durchgehende Bänder</span>
+            </button>
+            <button class="wp-style-card" data-wp-style="spectrum-beams">
+              <span class="wp-style-title">Spectrum Beams</span>
+              <span class="wp-style-desc">40 Lichtsäulen quer über alle Screens</span>
+            </button>
+          </div>
+
+          <div class="wp-controls-grid">
+            <button id="wpMasterBtn" class="btn btn-primary btn-sm">WALLPAPER STARTEN</button>
+            <div class="rp-slider-row">
+              <label for="wpBrightSlider">Helligkeit</label>
+              <input id="wpBrightSlider" type="range" min="10" max="100" value="85" />
+              <span id="wpBrightVal">85%</span>
+            </div>
+            <div class="rp-slider-row">
+              <label for="wpFpsSlider">FPS</label>
+              <input id="wpFpsSlider" type="range" min="15" max="60" step="5" value="30" />
+              <span id="wpFpsVal">30</span>
+            </div>
+          </div>
+
+          <div class="wp-toggles">
+            <label class="inline-toggle" title="Effekte laufen durchgehend vom linken bis zum rechten Monitor statt sich zu spiegeln">
+              <input id="wpSpanToggle" type="checkbox" checked />
+              <span>Alle Monitore überspannen (kein Spiegeln)</span>
+            </label>
+            <label class="inline-toggle">
+              <input id="wpBoomToggle" type="checkbox" checked />
+              <span>100% Weiß bei BUUM!</span>
+            </label>
+            <label class="inline-toggle" title="Pausiert automatisch bei Vollbild-Spielen / Videos (0% CPU)">
+              <input id="wpFullscreenToggle" type="checkbox" checked />
+              <span>Bei Vollbild pausieren</span>
+            </label>
+          </div>
+
+          <div id="wpErrorBox" class="auto-error hidden"></div>
+        </section>
+      </div>
+
+      <aside class="panel stage-right">
+        <div class="panel-header">
+          <span class="section-label">GERÄTE-INSPEKTOR</span>
+          <span id="devStatusBadge" class="hint">--</span>
+        </div>
+
+        <div id="devInspectorForm" class="dev-form">
+          <div class="dev-field">
+            <label for="devName">Name</label>
+            <input id="devName" type="text" placeholder="z. B. WLED Wandstreifen" />
+          </div>
+
+          <div class="dev-row-2">
+            <div class="dev-field">
+              <label for="devKind">Protokoll</label>
+              <select id="devKind" class="select-sm">
+                <option value="govee-dream-view">Govee DreamView (UDP 4003)</option>
+                <option value="govee-single">Govee Lampe 1-Zone (UDP 4003)</option>
+                <option value="wled-ddp">WLED / ESP32 DDP (UDP 4048)</option>
+                <option value="open-rgb">OpenRGB PC-SDK (TCP 6742)</option>
+                <option value="art-net">Art-Net 4 DMX512 (UDP 6454)</option>
+                <option value="wiz-udp">WiZ Smart-Lampe (UDP 38899)</option>
+              </select>
+            </div>
+            <div class="dev-field">
+              <label for="devRole">Konzert-Rolle (Preset)</label>
+              <select id="devRole" class="select-sm">
+                <option value="main">LED-Bar / Sub &amp; Snare (Main)</option>
+                <option value="laser">Laser / Moving Beams</option>
+                <option value="blinder">White Blinder (Große Momente)</option>
+                <option value="strobe">Strobe / Rhythmus-Blitzer</option>
+                <option value="wash">Stage Wash (Raum / Decke)</option>
+                <option value="accent">Accent (PC-RGB / Spots)</option>
+                <option value="left-wing">Left Wing (Linke Seite)</option>
+                <option value="right-wing">Right Wing (Rechte Seite)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="dev-row-host">
+            <div class="dev-field">
+              <label for="devHost">IP / Hostname</label>
+              <input id="devHost" type="text" placeholder="192.168.1.100" spellcheck="false" />
+            </div>
+            <div class="dev-field">
+              <label for="devPort">Port</label>
+              <input id="devPort" type="number" min="1" max="65535" value="4003" />
+            </div>
+          </div>
+
+          <div class="dev-row-2">
+            <div class="dev-field">
+              <label for="devZones">LED-Zonen</label>
+              <input id="devZones" type="number" min="1" max="300" value="10" />
+            </div>
+            <div class="dev-field">
+              <label for="devDelay">Sync-Delay (ms)</label>
+              <input id="devDelay" type="number" min="0" max="250" step="2" value="0" />
+            </div>
+          </div>
+          <p class="control-note">Tipp: Schnelle USB/WLED-Geräte auf +15 bis +25 ms stellen, damit sie exakt synchron zum Govee Wi-Fi-Streifen blitzen.</p>
+
+          <div class="control-block">
+            <div class="control-label">
+              <label for="devSpan">Breite auf Bühne</label>
+              <span id="devSpanVal">100%</span>
+            </div>
+            <input id="devSpan" type="range" min="5" max="100" value="100" />
+          </div>
+
+          <div class="control-block">
+            <div class="control-label">
+              <label for="devBright">Geräte-Helligkeit</label>
+              <span id="devBrightVal">100%</span>
+            </div>
+            <input id="devBright" type="range" min="0" max="100" value="100" />
+          </div>
+
+          <div class="dev-row-2">
+            <div class="dev-field">
+              <label for="devFps">Target FPS</label>
+              <input id="devFps" type="number" min="5" max="60" value="35" />
+            </div>
+            <div class="dev-field">
+              <label for="devGap">Min. Abstand (ms)</label>
+              <input id="devGap" type="number" min="4" max="150" value="18" />
+            </div>
+          </div>
+
+          <!-- Protocol-specific options -->
+          <div id="devOptGovee" class="toggle-row">
+            <label for="devBlend">Govee Segment-Blending (0x01)</label>
+            <input id="devBlend" type="checkbox" />
+          </div>
+
+          <div id="devOptOpenRgb" class="dev-row-2 hidden">
+            <div class="dev-field">
+              <label for="devOpenRgbIdx">OpenRGB Controller (leer = Alle)</label>
+              <input id="devOpenRgbIdx" type="number" min="0" max="63" placeholder="Alle" />
+            </div>
+            <div class="dev-field">
+              <label for="devOpenRgbZoneIdx">Zone / Header (leer = Alle)</label>
+              <input id="devOpenRgbZoneIdx" type="number" min="0" max="63" placeholder="Ganzes Gerät" />
+            </div>
+          </div>
+
+          <div id="devOptArtNet" class="dev-row-2 hidden">
+            <div class="dev-field">
+              <label for="devArtUniverse">Art-Net Universe</label>
+              <input id="devArtUniverse" type="number" min="0" max="32767" value="0" />
+            </div>
+            <div class="dev-field">
+              <label for="devArtChannel">DMX Start-Kanal</label>
+              <input id="devArtChannel" type="number" min="1" max="510" value="1" />
+            </div>
+          </div>
+
+          <div class="toggle-row">
+            <label for="devReversed">Richtung umkehren (Rechts &rarr; Links)</label>
+            <input id="devReversed" type="checkbox" />
+          </div>
+
+          <div class="toggle-row">
+            <label for="devEnabled">Gerät aktiv</label>
+            <input id="devEnabled" type="checkbox" checked />
+          </div>
+
+          <!-- Customizable Concert Role Behavior Profile (Auto-Show & Live) -->
+          <div class="role-profile-box">
+            <div class="role-profile-head">
+              <span class="section-label">ROLLEN-VERHALTEN (AUTO-SHOW &amp; LIVE)</span>
+              <button id="rpResetBtn" type="button" class="btn btn-secondary btn-xs" title="Auf Standard-Preset dieser Rolle zurücksetzen">Preset laden</button>
+            </div>
+
+            <div class="dev-row-2">
+              <div class="dev-field">
+                <label for="rpMotion">Bewegung</label>
+                <select id="rpMotion" class="select-sm">
+                  <option value="wave">Welle / Bass-Bed</option>
+                  <option value="laser-scan">Laser-Scan (Beams)</option>
+                  <option value="pulse-vu">Pulse-VU (Mitte)</option>
+                  <option value="sparkle">Sparkle / Blitze</option>
+                  <option value="static-hold">Flächig / Blinder</option>
+                </select>
+              </div>
+              <div class="dev-field">
+                <label for="rpColorMode">Farb-Modus</label>
+                <select id="rpColorMode" class="select-sm">
+                  <option value="palette">Konzert-Palette</option>
+                  <option value="pure-white">100% Kalt-Weiß</option>
+                  <option value="warm-white">Warm-Weiß (Blinder)</option>
+                  <option value="accent-only">Akzent / Laser</option>
+                  <option value="custom">Eigene Farbe</option>
+                </select>
+              </div>
+            </div>
+
+            <div id="rpCustomColorRow" class="toggle-row hidden">
+              <label for="rpCustomColor">Eigene Geräte-Farbe</label>
+              <input id="rpCustomColor" type="color" value="#00ff6e" class="color-picker-sm" />
+            </div>
+
+            <div class="rp-sliders">
+              <div class="rp-slider-row">
+                <label for="rpBase">Grundlicht</label>
+                <input id="rpBase" type="range" min="0" max="100" value="85" />
+                <span id="rpBaseVal">85%</span>
+              </div>
+              <div class="rp-slider-row">
+                <label for="rpSpeed">Tempo</label>
+                <input id="rpSpeed" type="range" min="20" max="300" step="5" value="100" />
+                <span id="rpSpeedVal">1.0x</span>
+              </div>
+              <div class="rp-slider-row">
+                <label for="rpSub">Sub / Kick</label>
+                <input id="rpSub" type="range" min="0" max="100" value="100" />
+                <span id="rpSubVal">100%</span>
+              </div>
+              <div class="rp-slider-row">
+                <label for="rpSnare">Snare</label>
+                <input id="rpSnare" type="range" min="0" max="100" value="90" />
+                <span id="rpSnareVal">90%</span>
+              </div>
+              <div class="rp-slider-row">
+                <label for="rpHat">Hi-Hat / Air</label>
+                <input id="rpHat" type="range" min="0" max="100" value="55" />
+                <span id="rpHatVal">55%</span>
+              </div>
+              <div class="rp-slider-row">
+                <label for="rpDrop">Drop</label>
+                <input id="rpDrop" type="range" min="0" max="100" value="100" />
+                <span id="rpDropVal">100%</span>
+              </div>
+              <div class="rp-slider-row">
+                <label for="rpBoom">BUUM! Weiß</label>
+                <input id="rpBoom" type="range" min="0" max="100" value="100" />
+                <span id="rpBoomVal">100%</span>
+              </div>
+            </div>
+
+            <div class="toggle-row">
+              <label for="rpOnlyBig" title="Bleibt in normalen Parts komplett aus und leuchtet nur bei Drop, BUUM! & Build-Up-Finale">Nur große Momente (Blinder)</label>
+              <input id="rpOnlyBig" type="checkbox" />
+            </div>
+            <div class="toggle-row">
+              <label for="rpDimBuildup">Im Build-Up abdimmen</label>
+              <input id="rpDimBuildup" type="checkbox" />
+            </div>
+            <div class="toggle-row">
+              <label for="rpAllowStrobe">Strobes / Peak-Blitze erlauben</label>
+              <input id="rpAllowStrobe" type="checkbox" checked />
+            </div>
+            <div class="toggle-row">
+              <label for="rpSmoothWash">Weiche Raum-Glättung (Wash)</label>
+              <input id="rpSmoothWash" type="checkbox" />
+            </div>
+          </div>
+
+          <div id="devErrorMsg" class="auto-error hidden"></div>
+
+          <div class="dev-form-actions">
+            <button id="devSaveBtn" class="btn btn-primary btn-sm">Speichern</button>
+            <button id="devDeleteBtn" class="btn btn-danger btn-sm">Entfernen</button>
+          </div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <script src="timeline.js"></script>
+  <script src="stage.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
