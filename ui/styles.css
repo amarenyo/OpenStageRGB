@@ -1079,8 +1079,10 @@ input[type="range"] {
 
 .phase-hero {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
+  gap: 10px;
   background: #070b14;
   border: 1px solid var(--panel-border);
   border-radius: 10px;
@@ -1142,6 +1144,32 @@ input[type="range"] {
   font-size: 22px;
   font-weight: 700;
   color: var(--accent);
+}
+
+.phase-stat-val.vibe-smooth {
+  color: #7ee8fa;
+}
+
+.phase-stat-val.vibe-balanced {
+  color: var(--accent);
+}
+
+.phase-stat-val.vibe-energetic {
+  color: #ff4fa3;
+}
+
+.phase-stat-val.vibe-overdrive {
+  color: #ff3b5c;
+  text-shadow: 0 0 12px rgba(255, 59, 92, 0.7);
+}
+
+.phase-stat-val.vibe-idle {
+  color: var(--muted);
+}
+
+.phase-stat-val.vibe-bypassed {
+  opacity: 0.45;
+  text-decoration: line-through;
 }
 
 .beat-leds {
@@ -1272,7 +1300,7 @@ input[type="range"] {
 
 .style-cards {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(2, 1fr);
   gap: 10px;
 }
 
@@ -1298,6 +1326,12 @@ input[type="range"] {
   border-color: var(--accent);
   background: rgba(0, 212, 255, 0.15);
   box-shadow: 0 0 14px rgba(0, 212, 255, 0.2);
+}
+
+.style-card-rave.active {
+  border-color: #ff3b5c;
+  background: linear-gradient(135deg, rgba(255, 46, 147, 0.22), rgba(255, 90, 31, 0.18));
+  box-shadow: 0 0 16px rgba(255, 59, 92, 0.35);
 }
 
 .style-title {

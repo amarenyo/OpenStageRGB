@@ -14,6 +14,7 @@ pub enum AutoStyle {
     #[default]
     Concert,
     Club,
+    Rave,
     Ambient,
 }
 
@@ -28,14 +29,64 @@ pub enum MusicalPhase {
     Drop,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SongVibe {
+    #[default]
+    Balanced,
+    Smooth,
+    Energetic,
+    Overdrive,
+}
+
+/// Maps `smoothness ∈ [0.0..1.0]` onto a smoothstep calm attenuation factor `∈ [0.0..1.0]`.
+/// Energetic / techno songs (`smoothness <= 0.35`) return `0.0` (zero attenuation), while
+/// ballads / cinematic songs (`smoothness >= 0.80`) reach `1.0` (full smooth lighting).
+#[inline]
+pub fn smooth_calm_factor(smoothness: f32) -> f32 {
+    if !smoothness.is_finite() {
+        return 0.0;
+    }
+    let x = ((smoothness - 0.35) / 0.45).clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// Computes effective Hardstyle / Festival Rave overdrive drive `∈ [0.0..1.0]`.
+/// - `Ambient` always returns `0.0`.
+/// - `Rave` guarantees high festival drive (`0.65..1.0`) whenever not calmed by a smooth ballad.
+/// - `Concert` / `Club` automatically unlock overdrive effects when heavy Hardstyle/Hardcore plays!
+#[inline]
+pub fn effective_rave_drive(auto: &AutoAnalysisState, cfg: &AutoConfig) -> f32 {
+    if cfg.style == AutoStyle::Ambient {
+        return 0.0;
+    }
+    let calm = if cfg.adaptive_smooth {
+        smooth_calm_factor(auto.smoothness)
+    } else {
+        0.0
+    };
+    let detected = if auto.rave_intensity.is_finite() {
+        auto.rave_intensity.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let raw = match cfg.style {
+        AutoStyle::Rave => (0.65 + detected * 0.35).clamp(0.0, 1.0),
+        AutoStyle::Concert | AutoStyle::Club => detected,
+        AutoStyle::Ambient => 0.0,
+    };
+    (raw * (1.0 - calm)).clamp(0.0, 1.0)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct AutoConfig {
     pub enabled: bool,
     pub style: AutoStyle,
     pub sensitivity: f32,
     pub auto_color_shift: bool,
     pub strobe_on_drops: bool,
+    pub adaptive_smooth: bool,
 }
 
 impl Default for AutoConfig {
@@ -46,6 +97,7 @@ impl Default for AutoConfig {
             sensitivity: 1.0,
             auto_color_shift: true,
             strobe_on_drops: true,
+            adaptive_smooth: true,
         }
     }
 }
@@ -79,6 +131,13 @@ pub struct AutoAnalysisState {
     pub last_peak_strobe_at: Option<Instant>,
     pub last_audio_at: Option<Instant>,
     pub motion_phase: f32,
+    /// Continuous smoothness score: `0.0` = hard techno/club/EDM, `1.0` = smooth ballad/cinematic.
+    pub smoothness: f32,
+    /// Continuous Hardstyle / Rawstyle / Hardcore festival intensity `∈ [0.0..1.0]`.
+    pub rave_intensity: f32,
+    /// Surges `0.0..1.0` during rapid Hardstyle kick-rolls / pre-drop machine-gun percussion.
+    pub kick_roll_env: f32,
+    pub vibe: SongVibe,
 }
 
 impl Default for AutoAnalysisState {
@@ -110,6 +169,10 @@ impl Default for AutoAnalysisState {
             last_peak_strobe_at: None,
             last_audio_at: None,
             motion_phase: 0.0,
+            smoothness: 0.0,
+            rave_intensity: 0.0,
+            kick_roll_env: 0.0,
+            vibe: SongVibe::Balanced,
         }
     }
 }
@@ -126,7 +189,11 @@ pub struct AutoTelemetry {
     pub sensitivity: f32,
     pub auto_color_shift: bool,
     pub strobe_on_drops: bool,
+    pub adaptive_smooth: bool,
     pub phase: MusicalPhase,
+    pub vibe: SongVibe,
+    pub smoothness: f32,
+    pub rave_intensity: f32,
     pub sub_level: f32,
     pub low_mid_level: f32,
     pub snare_level: f32,
@@ -154,12 +221,20 @@ impl AutoAnalysisState {
                 out.snare_level *= decay;
                 out.hat_level *= decay;
                 out.total_level *= decay;
-                // Keep buildup_tension alive briefly (~0.5s) across pre-drop silence gaps
-                if idle_s > 0.55 {
-                    out.buildup_tension *= (-(idle_s - 0.55) * 4.0).exp();
+                out.kick_roll_env *= decay;
+                // Keep buildup_tension alive across pre-drop / Hardstyle fake-drop silence gaps
+                if idle_s > 0.75 {
+                    out.buildup_tension *= (-(idle_s - 0.75) * 4.0).exp();
                 }
                 if idle_s > 1.1 {
                     out.phase = MusicalPhase::Silence;
+                }
+                if idle_s > 1.5 {
+                    out.bpm = 0.0;
+                    out.smoothness = 0.5;
+                    out.rave_intensity = 0.0;
+                    out.kick_roll_env = 0.0;
+                    out.vibe = SongVibe::Balanced;
                 }
             }
         }
@@ -181,7 +256,11 @@ impl AutoAnalysisState {
             sensitivity: cfg.sensitivity,
             auto_color_shift: cfg.auto_color_shift,
             strobe_on_drops: cfg.strobe_on_drops,
+            adaptive_smooth: cfg.adaptive_smooth,
             phase: decayed.phase,
+            vibe: decayed.vibe,
+            smoothness: (decayed.smoothness.clamp(0.0, 1.0) * 100.0).round() / 100.0,
+            rave_intensity: (decayed.rave_intensity.clamp(0.0, 1.0) * 100.0).round() / 100.0,
             sub_level: (decayed.sub_level * 100.0).round() / 100.0,
             low_mid_level: (decayed.low_mid_level * 100.0).round() / 100.0,
             snare_level: (decayed.snare_level * 100.0).round() / 100.0,
@@ -192,7 +271,8 @@ impl AutoAnalysisState {
             snare_flash: recent(decayed.last_snare_at, 130),
             hat_flash: recent(decayed.last_hat_at, 95),
             drop_flash: recent(decayed.last_drop_at, 900),
-            boom_flash: recent(decayed.last_boom_at, 260),
+            boom_flash: recent(decayed.last_boom_at, 260)
+                && !(cfg.adaptive_smooth && smooth_calm_factor(decayed.smoothness) >= 0.65),
             drop_count: decayed.drop_count,
         }
     }
@@ -386,6 +466,24 @@ pub struct BeatDropAnalyzer {
     bass_dropout_secs: f32,
     recent_onset_density: f32,
 
+    // Medium-term song character trackers (~6s window) for Smooth/Ballad vs Techno/EDM detection.
+    // Uses 30ms-vs-350ms RMS envelope punch (immune to 10ms window-beating on sustained low bass notes!)
+    env_fast_sub: f32,
+    env_fast_snare: f32,
+    env_fast_hat: f32,
+    env_fast_tot: f32,
+    env_slow_sub: f32,
+    env_slow_snare: f32,
+    env_slow_hat: f32,
+    env_slow_tot: f32,
+    last_punch_kick_ms: f64,
+    last_punch_snare_ms: f64,
+    last_punch_hat_ms: f64,
+    kick_rate_hz: f32,
+    perc_rate_hz: f32,
+    punch_ema: f32,
+    adaptive_smooth_motion: bool,
+
     // Sample-clock timestamps (ms) so BPM & cooldowns are immune to OS callback jitter
     last_kick_dsp_ms: f64,
     last_snare_dsp_ms: f64,
@@ -447,6 +545,21 @@ impl BeatDropAnalyzer {
             rising_secs: 0.0,
             bass_dropout_secs: 0.0,
             recent_onset_density: 0.0,
+            env_fast_sub: 0.0,
+            env_fast_snare: 0.0,
+            env_fast_hat: 0.0,
+            env_fast_tot: 0.0,
+            env_slow_sub: 0.0,
+            env_slow_snare: 0.0,
+            env_slow_hat: 0.0,
+            env_slow_tot: 0.0,
+            last_punch_kick_ms: -10_000.0,
+            last_punch_snare_ms: -10_000.0,
+            last_punch_hat_ms: -10_000.0,
+            kick_rate_hz: 0.0,
+            perc_rate_hz: 0.0,
+            punch_ema: 0.0,
+            adaptive_smooth_motion: true,
             last_kick_dsp_ms: -10_000.0,
             last_snare_dsp_ms: -10_000.0,
             last_hat_dsp_ms: -10_000.0,
@@ -455,8 +568,16 @@ impl BeatDropAnalyzer {
             drop_entered_dsp_ms: None,
             last_peak_strobe_dsp_ms: -10_000.0,
             kick_intervals_ms: VecDeque::with_capacity(10),
-            state: AutoAnalysisState::default(),
+            state: AutoAnalysisState {
+                smoothness: 0.5,
+                vibe: SongVibe::Balanced,
+                ..AutoAnalysisState::default()
+            },
         }
+    }
+
+    pub fn set_adaptive_smooth_motion(&mut self, enabled: bool) {
+        self.adaptive_smooth_motion = enabled;
     }
 
     fn reset_after_long_silence(&mut self) {
@@ -477,12 +598,27 @@ impl BeatDropAnalyzer {
         self.rising_secs = 0.0;
         self.bass_dropout_secs = 0.0;
         self.recent_onset_density = 0.0;
+        self.env_fast_sub = 0.0;
+        self.env_fast_snare = 0.0;
+        self.env_fast_hat = 0.0;
+        self.env_fast_tot = 0.0;
+        self.env_slow_sub = 0.0;
+        self.env_slow_snare = 0.0;
+        self.env_slow_hat = 0.0;
+        self.env_slow_tot = 0.0;
+        self.kick_rate_hz = 0.0;
+        self.perc_rate_hz = 0.0;
+        self.punch_ema = 0.0;
         self.drop_entered_dsp_ms = None;
         self.kick_intervals_ms.clear();
         self.state.bpm = 0.0;
         self.state.buildup_tension = 0.0;
         self.state.drop_entered_at = None;
         self.state.phase = MusicalPhase::Silence;
+        self.state.smoothness = 0.5;
+        self.state.rave_intensity = 0.0;
+        self.state.kick_roll_env = 0.0;
+        self.state.vibe = SongVibe::Balanced;
     }
 
     /// Feeds interleaved audio frames (`channels >= 1`) into the real-time DSP pipeline.
@@ -514,6 +650,21 @@ impl BeatDropAnalyzer {
                 let d_peak = (-gap_s / 8.0).exp();
                 self.peak_raw_sub *= d_peak;
                 self.peak_raw_tot *= d_peak;
+                let d_rate = (-gap_s / 6.0).exp();
+                self.kick_rate_hz *= d_rate;
+                self.perc_rate_hz *= d_rate;
+                self.punch_ema *= d_rate;
+                let d_fast_sub = (-gap_s / 0.030).exp();
+                let d_fast_hi = (-gap_s / 0.018).exp();
+                let d_env = (-gap_s / 0.35).exp();
+                self.env_fast_sub *= d_fast_sub;
+                self.env_fast_snare *= d_fast_hi;
+                self.env_fast_hat *= d_fast_hi;
+                self.env_fast_tot *= d_fast_sub;
+                self.env_slow_sub *= d_env;
+                self.env_slow_snare *= d_env;
+                self.env_slow_hat *= d_env;
+                self.env_slow_tot *= d_env;
                 self.dsp_time_ms += (gap_s * 1000.0) as f64;
             }
         }
@@ -571,7 +722,11 @@ impl BeatDropAnalyzer {
         let dt = self.hop_dt_s;
         self.dsp_time_ms += (dt * 1000.0) as f64;
         let t_ms = self.dsp_time_ms;
-        let sens = sensitivity.clamp(0.4, 2.2);
+        let sens = if sensitivity.is_finite() {
+            sensitivity.clamp(0.4, 2.2)
+        } else {
+            1.0
+        };
         let mut events = HopEvents::default();
 
         self.state.last_audio_at = Some(now);
@@ -597,9 +752,23 @@ impl BeatDropAnalyzer {
             self.prev_sub *= decay;
             self.prev_snare *= decay;
             self.prev_hat *= decay;
+            let d_rate = (-dt / 6.0).exp();
+            self.kick_rate_hz *= d_rate;
+            self.perc_rate_hz *= d_rate;
+            self.punch_ema *= d_rate;
+            self.env_fast_sub *= decay;
+            self.env_fast_snare *= decay;
+            self.env_fast_hat *= decay;
+            self.env_fast_tot *= decay;
+            let d_slow = (-dt / 0.35).exp();
+            self.env_slow_sub *= d_slow;
+            self.env_slow_snare *= d_slow;
+            self.env_slow_hat *= d_slow;
+            self.env_slow_tot *= d_slow;
+            self.state.kick_roll_env *= decay;
 
-            // Preserve buildup_tension across short ~200-450ms pre-drop silence gaps (classic concert breath!)
-            if self.silence_secs > 0.50 {
+            // Preserve buildup_tension across ~200-750ms pre-drop / Hardstyle fake-drop silence gaps!
+            if self.silence_secs > 0.75 {
                 self.rising_secs = (self.rising_secs - dt * 2.0).max(0.0);
                 self.bass_dropout_secs = (self.bass_dropout_secs - dt * 2.0).max(0.0);
                 self.state.buildup_tension *= (-dt * 4.5).exp();
@@ -640,7 +809,16 @@ impl BeatDropAnalyzer {
         self.state.total_level = smooth_band(self.state.total_level, tot_n.min(1.0), 0.45, 0.12);
 
         // Continuous wrapped motion & build-up phases (immune to frequency-modulation phase jumps!)
-        let speed_boost = 0.35 + self.state.total_level * 1.6 + self.state.sub_level * 0.8;
+        // Smoothly slows down during ballads and accelerates slightly during Hardstyle Overdrive.
+        let smooth_speed = if self.adaptive_smooth_motion {
+            1.0 - smooth_calm_factor(self.state.smoothness) * 0.56
+        } else {
+            1.0
+        };
+        let rave_speed = 1.0 + self.state.rave_intensity * 0.42;
+        let speed_boost = (0.35 + self.state.total_level * 1.6 + self.state.sub_level * 0.8)
+            * smooth_speed
+            * rave_speed;
         self.state.motion_phase = (self.state.motion_phase + dt * speed_boost) % 10_000.0;
         let buildup_hz = 1.2 + self.state.buildup_tension * 4.5;
         self.state.buildup_phase = (self.state.buildup_phase + dt * buildup_hz) % 1.0;
@@ -668,15 +846,20 @@ impl BeatDropAnalyzer {
         let hat_thresh = (hat_mean + (1.55 * k_scale) * hat_std).max(0.055 * k_scale);
 
         // 1. KICK DRUM detection (32-125 Hz punch) using sample-accurate DSP clock
-        if sub_flux > kick_thresh && sub_n > 0.22 * k_scale && (t_ms - self.last_kick_dsp_ms) >= 170.0
+        self.state.kick_roll_env *= (-dt * 3.8).exp();
+        if sub_flux > kick_thresh && sub_n > 0.22 * k_scale && (t_ms - self.last_kick_dsp_ms) >= 150.0
         {
             let ibi_ms = (t_ms - self.last_kick_dsp_ms) as f32;
-            if (315.0..=860.0).contains(&ibi_ms) {
+            if (280.0..=860.0).contains(&ibi_ms) {
                 if self.kick_intervals_ms.len() >= 8 {
                     self.kick_intervals_ms.pop_front();
                 }
                 self.kick_intervals_ms.push_back(ibi_ms);
                 self.state.bpm = estimate_median_bpm(&self.kick_intervals_ms);
+            }
+            // Rapid Hardstyle kick-rolls (1/8th or 1/16th kicks faster than ~310ms)
+            if (150.0..310.0).contains(&ibi_ms) {
+                self.state.kick_roll_env = (self.state.kick_roll_env + 0.48).min(1.0);
             }
             self.last_kick_dsp_ms = t_ms;
             self.state.last_kick_at = Some(now);
@@ -708,6 +891,171 @@ impl BeatDropAnalyzer {
         }
 
         self.recent_onset_density *= (-dt * 1.1).exp();
+
+        // Smooth-Song / Ballad vs. Techno / EDM character classifier:
+        // Compare fast RMS envelopes (30ms for sub to reject 10ms window-beating on sustained low
+        // bass/cello notes; 18ms for snare/hat to catch crisp drum attacks!) against 350ms sustained
+        // envelopes, with spectral tilt compensation (1.35 / 1.65 / 2.15) and per-band normalization
+        // so mastered wall-of-sound EDM/Techno/Dubstep drops stay Energetic while smooth ballads
+        // (like Billie Eilish "No Time To Die", even during loud orchestral swells) stay Smooth!
+        let a_fast_sub = 1.0 - (-dt / 0.030).exp();
+        let a_fast_hi = 1.0 - (-dt / 0.018).exp();
+        let a_slow = 1.0 - (-dt / 0.350).exp();
+        self.env_fast_sub += a_fast_sub * (rms_sub - self.env_fast_sub);
+        self.env_fast_snare += a_fast_hi * (rms_snare - self.env_fast_snare);
+        self.env_fast_hat += a_fast_hi * (rms_hat - self.env_fast_hat);
+        self.env_fast_tot += a_fast_sub * (rms_tot - self.env_fast_tot);
+        self.env_slow_sub += a_slow * (rms_sub - self.env_slow_sub);
+        self.env_slow_snare += a_slow * (rms_snare - self.env_slow_snare);
+        self.env_slow_hat += a_slow * (rms_hat - self.env_slow_hat);
+        self.env_slow_tot += a_slow * (rms_tot - self.env_slow_tot);
+
+        let norm_tot = self.env_slow_tot.max(rms_tot * 0.25).max(0.006);
+        let sub_ref = (self.env_slow_sub * 0.55 + norm_tot * 0.45).max(0.005);
+        let snare_ref = (self.env_slow_snare * 0.55 + norm_tot * 0.45).max(0.005);
+        let hat_ref = (self.env_slow_hat * 0.55 + norm_tot * 0.45).max(0.004);
+
+        let sub_punch = (((self.env_fast_sub - self.env_slow_sub * 1.08) * 1.35) / sub_ref).max(0.0);
+        let snare_punch =
+            (((self.env_fast_snare - self.env_slow_snare * 1.08) * 1.65) / snare_ref).max(0.0);
+        let hat_punch = (((self.env_fast_hat - self.env_slow_hat * 1.08) * 2.15) / hat_ref).max(0.0);
+        let tot_punch = ((self.env_fast_tot - self.env_slow_tot * 1.08) / norm_tot).max(0.0);
+
+        const RATE_TAU_S: f32 = 6.0;
+        let rate_decay = (-dt / RATE_TAU_S).exp();
+        self.kick_rate_hz *= rate_decay;
+        self.perc_rate_hz *= rate_decay;
+
+        if sub_punch > 0.24 && (t_ms - self.last_punch_kick_ms) >= 220.0 {
+            self.last_punch_kick_ms = t_ms;
+            self.kick_rate_hz = (self.kick_rate_hz + 1.0 / RATE_TAU_S).min(6.0);
+            self.perc_rate_hz = (self.perc_rate_hz + 1.0 / RATE_TAU_S).min(14.0);
+        }
+        if snare_punch > 0.22 && (t_ms - self.last_punch_snare_ms) >= 180.0 {
+            self.last_punch_snare_ms = t_ms;
+            self.perc_rate_hz = (self.perc_rate_hz + 0.95 / RATE_TAU_S).min(14.0);
+        }
+        if hat_punch > 0.16 && (t_ms - self.last_punch_hat_ms) >= 110.0 {
+            self.last_punch_hat_ms = t_ms;
+            self.perc_rate_hz = (self.perc_rate_hz + 0.55 / RATE_TAU_S).min(14.0);
+        }
+
+        let hop_punch = (sub_punch + snare_punch + hat_punch * 0.8 + tot_punch * 0.5).clamp(0.0, 2.5);
+        let alpha_punch = 1.0 - (-dt / 4.5).exp();
+        self.punch_ema += alpha_punch * (hop_punch - self.punch_ema);
+
+        let kick_drive = ((self.kick_rate_hz - 0.55) / 1.05).clamp(0.0, 1.0);
+        let perc_drive = ((self.perc_rate_hz - 1.10) / 2.00).clamp(0.0, 1.0);
+        let punch_drive = ((self.punch_ema - 0.045) / 0.175).clamp(0.0, 1.0);
+        let tempo_boost = if self.state.bpm >= 108.0 && self.kick_rate_hz >= 0.85 {
+            ((self.state.bpm - 104.0) / 30.0).clamp(0.0, 1.0) * 0.22
+        } else {
+            0.0
+        };
+        let rhythm_intensity =
+            (kick_drive * 0.42 + perc_drive * 0.38 + punch_drive * 0.28 + tempo_boost)
+                .clamp(0.0, 1.0);
+        let target_smooth = (1.0 - rhythm_intensity).clamp(0.0, 1.0);
+
+        // Asymmetric smoothing: calm down slowly (3.8s, resists brief techno breakdowns)
+        // and energize slightly faster (1.8s) when a real club/techno beat kicks in.
+        let smooth_tau = if target_smooth > self.state.smoothness {
+            3.8
+        } else {
+            1.8
+        };
+        let alpha_smooth = 1.0 - (-dt / smooth_tau).exp();
+        self.state.smoothness = (self.state.smoothness
+            + alpha_smooth * (target_smooth - self.state.smoothness))
+            .clamp(0.0, 1.0);
+
+        // Hardstyle / Rawstyle / Hardcore Overdrive detector (~140-200 BPM relentless kicks,
+        // distorted sub+screech crunch & dense percussion). Mutually exclusive with Smooth!
+        let fast_bpm = if self.state.bpm >= 134.0 && self.kick_rate_hz >= 1.50 {
+            ((self.state.bpm - 134.0) / 22.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let hard_kick_rate = ((self.kick_rate_hz - 1.85) / 0.72).clamp(0.0, 1.0);
+        let heavy_perc = ((self.perc_rate_hz - 2.30) / 2.20).clamp(0.0, 1.0);
+        let heavy_punch = ((self.punch_ema - 0.14) / 0.22).clamp(0.0, 1.0);
+        let crunch_drive = ((self.state.sub_level * 0.55
+            + self.state.snare_level * 0.30
+            + self.state.low_mid_level * 0.25
+            - 0.32)
+            / 0.46)
+            .clamp(0.0, 1.0);
+        let non_smooth_gate = (1.0 - self.state.smoothness * 1.45).clamp(0.0, 1.0);
+        let target_rave = ((fast_bpm * 0.38
+            + hard_kick_rate * 0.34
+            + heavy_perc * 0.18
+            + heavy_punch * 0.18
+            + crunch_drive * 0.14)
+            .clamp(0.0, 1.0))
+            * non_smooth_gate;
+        let rave_tau = if target_rave > self.state.rave_intensity {
+            2.0
+        } else {
+            3.5
+        };
+        let alpha_rave = 1.0 - (-dt / rave_tau).exp();
+        self.state.rave_intensity = (self.state.rave_intensity
+            + alpha_rave * (target_rave - self.state.rave_intensity))
+            .clamp(0.0, 1.0);
+
+        if self.recent_onset_density > 5.2 && self.state.rave_intensity > 0.35 {
+            self.state.kick_roll_env = (self.state.kick_roll_env + dt * 1.4).min(1.0);
+        }
+
+        // Hysteresis deadband prevents rapid UI/mode flickering near boundaries
+        self.state.vibe = match self.state.vibe {
+            SongVibe::Smooth => {
+                if self.state.rave_intensity >= 0.65 && self.state.smoothness <= 0.25 {
+                    SongVibe::Overdrive
+                } else if self.state.smoothness < 0.30 {
+                    SongVibe::Energetic
+                } else if self.state.smoothness < 0.54 {
+                    SongVibe::Balanced
+                } else {
+                    SongVibe::Smooth
+                }
+            }
+            SongVibe::Overdrive => {
+                if self.state.smoothness > 0.64 {
+                    SongVibe::Smooth
+                } else if self.state.rave_intensity < 0.48 {
+                    if self.state.smoothness > 0.38 {
+                        SongVibe::Balanced
+                    } else {
+                        SongVibe::Energetic
+                    }
+                } else {
+                    SongVibe::Overdrive
+                }
+            }
+            SongVibe::Energetic => {
+                if self.state.smoothness > 0.64 {
+                    SongVibe::Smooth
+                } else if self.state.rave_intensity >= 0.65 && self.state.smoothness <= 0.25 {
+                    SongVibe::Overdrive
+                } else if self.state.smoothness > 0.38 {
+                    SongVibe::Balanced
+                } else {
+                    SongVibe::Energetic
+                }
+            }
+            SongVibe::Balanced => {
+                if self.state.smoothness >= 0.62 {
+                    SongVibe::Smooth
+                } else if self.state.rave_intensity >= 0.65 && self.state.smoothness <= 0.25 {
+                    SongVibe::Overdrive
+                } else if self.state.smoothness <= 0.30 {
+                    SongVibe::Energetic
+                } else {
+                    SongVibe::Balanced
+                }
+            }
+        };
 
         // Multi-timescale RAW RMS energy envelopes (volume-invariant ratios, never squashed by AGC!)
         let alpha_short = 1.0 - (-dt / 0.30).exp();
@@ -777,14 +1125,22 @@ impl BeatDropAnalyzer {
                         .map(|t0| ((t_ms - t0) / 1000.0) as f32)
                         .unwrap_or(10.0);
 
-                    // Peak strobe burst when kick & snare hit within 45ms of each other during heavy Drop
+                    // Peak strobe burst when kick & snare hit within 45ms of each other during heavy Drop,
+                    // OR bar-locked every 8th kick / rapid kick-roll during Hardstyle Overdrive!
                     let kick_and_snare_close = (t_ms - self.last_kick_dsp_ms) <= 45.0
                         && (t_ms - self.last_snare_dsp_ms) <= 45.0;
-                    if kick_and_snare_close
+                    let overdrive_active = self.state.rave_intensity >= 0.55;
+                    let strobe_cooldown_ms = if overdrive_active { 1_200.0 } else { 2_200.0 };
+                    let hardstyle_bar_strobe = overdrive_active
+                        && drop_age_s > 0.55
+                        && ((events.kick && self.state.kick_count % 8 == 0 && sub_n > 0.45)
+                            || self.state.kick_roll_env > 0.45);
+                    if ((kick_and_snare_close
                         && (events.kick || events.snare)
                         && sub_n > 0.62
-                        && drop_age_s > 1.1
-                        && (t_ms - self.last_peak_strobe_dsp_ms) >= 2_200.0
+                        && drop_age_s > 1.1)
+                        || hardstyle_bar_strobe)
+                        && (t_ms - self.last_peak_strobe_dsp_ms) >= strobe_cooldown_ms
                     {
                         self.last_peak_strobe_dsp_ms = t_ms;
                         self.state.last_peak_strobe_at = Some(now);
@@ -874,7 +1230,7 @@ fn estimate_median_bpm(intervals_ms: &VecDeque<f32>) -> f32 {
     if median_ms <= 1.0 {
         return 0.0;
     }
-    (60_000.0 / median_ms).clamp(70.0, 190.0)
+    (60_000.0 / median_ms).clamp(70.0, 205.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -885,6 +1241,7 @@ pub struct AutoAudioCapture {
     pub state: Arc<Mutex<AutoAnalysisState>>,
     enabled_flag: Arc<AtomicBool>,
     sensitivity_bits: Arc<AtomicU32>,
+    adaptive_smooth_flag: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
     wake: Arc<(Mutex<bool>, Condvar)>,
     handle: Mutex<Option<JoinHandle<()>>>,
@@ -898,12 +1255,14 @@ impl AutoAudioCapture {
         let state = Arc::new(Mutex::new(AutoAnalysisState::default()));
         let enabled_flag = Arc::new(AtomicBool::new(false));
         let sensitivity_bits = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let adaptive_smooth_flag = Arc::new(AtomicBool::new(true));
         let running = Arc::new(AtomicBool::new(true));
         let wake = Arc::new((Mutex::new(false), Condvar::new()));
 
         let state_bg = Arc::clone(&state);
         let enabled_bg = Arc::clone(&enabled_flag);
         let sens_bg = Arc::clone(&sensitivity_bits);
+        let smooth_bg = Arc::clone(&adaptive_smooth_flag);
         let running_bg = Arc::clone(&running);
         let wake_bg = Arc::clone(&wake);
         let on_beat = Arc::new(on_beat_wakeup);
@@ -911,7 +1270,15 @@ impl AutoAudioCapture {
         let handle = thread::Builder::new()
             .name("wasapi-auto-capture".to_string())
             .spawn(move || {
-                capture_manager_loop(state_bg, enabled_bg, sens_bg, running_bg, wake_bg, on_beat);
+                capture_manager_loop(
+                    state_bg,
+                    enabled_bg,
+                    sens_bg,
+                    smooth_bg,
+                    running_bg,
+                    wake_bg,
+                    on_beat,
+                );
             })
             .ok();
 
@@ -919,6 +1286,7 @@ impl AutoAudioCapture {
             state,
             enabled_flag,
             sensitivity_bits,
+            adaptive_smooth_flag,
             running,
             wake,
             handle: Mutex::new(handle),
@@ -926,8 +1294,17 @@ impl AutoAudioCapture {
     }
 
     pub fn update_config(&self, cfg: AutoConfig) {
-        self.sensitivity_bits
-            .store(cfg.sensitivity.clamp(0.4, 2.2).to_bits(), Ordering::Relaxed);
+        let sens = if cfg.sensitivity.is_finite() {
+            cfg.sensitivity.clamp(0.4, 2.2)
+        } else {
+            1.0
+        };
+        self.sensitivity_bits.store(sens.to_bits(), Ordering::Relaxed);
+        // Ambient style already applies its own slow motion multipliers — avoid double-slowing!
+        self.adaptive_smooth_flag.store(
+            cfg.adaptive_smooth && cfg.style != AutoStyle::Ambient,
+            Ordering::Relaxed,
+        );
         self.enabled_flag.store(cfg.enabled, Ordering::SeqCst);
         if let Ok(mut flag) = self.wake.0.lock() {
             *flag = true;
@@ -953,6 +1330,7 @@ fn capture_manager_loop<F>(
     shared_state: Arc<Mutex<AutoAnalysisState>>,
     enabled_flag: Arc<AtomicBool>,
     sensitivity_bits: Arc<AtomicU32>,
+    adaptive_smooth_flag: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
     wake: Arc<(Mutex<bool>, Condvar)>,
     on_beat: Arc<F>,
@@ -998,6 +1376,7 @@ fn capture_manager_loop<F>(
                     &device,
                     Arc::clone(&shared_state),
                     Arc::clone(&sensitivity_bits),
+                    Arc::clone(&adaptive_smooth_flag),
                     Arc::clone(&stream_errored),
                     Arc::clone(&on_beat),
                 ) {
@@ -1045,6 +1424,7 @@ fn open_loopback_stream<F>(
     device: &cpal::Device,
     shared_state: Arc<Mutex<AutoAnalysisState>>,
     sensitivity_bits: Arc<AtomicU32>,
+    adaptive_smooth_flag: Arc<AtomicBool>,
     stream_errored: Arc<AtomicBool>,
     on_beat: Arc<F>,
 ) -> Result<cpal::Stream, String>
@@ -1071,6 +1451,7 @@ where
     // Real-time audio callback: lock-free sensitivity read, zero heap allocations, no app-state locks!
     let mut handle_f32 = move |data: &[f32]| {
         let sens = f32::from_bits(sensitivity_bits.load(Ordering::Relaxed));
+        analyzer.set_adaptive_smooth_motion(adaptive_smooth_flag.load(Ordering::Relaxed));
         let now = Instant::now();
         let events = analyzer.process_interleaved(data, channels, sens, now);
 
@@ -1285,6 +1666,7 @@ mod tests {
         assert!(analyzer.state.sub_level.is_finite());
         assert!(analyzer.state.total_level.is_finite());
         assert!(analyzer.state.motion_phase.is_finite());
+        assert!(analyzer.state.smoothness.is_finite());
     }
 
     #[test]
@@ -1320,5 +1702,249 @@ mod tests {
             "expected massive 55 Hz bass slam to trigger 100% white boom flash"
         );
         assert!(analyzer.state.last_boom_at.is_some());
+    }
+
+    #[test]
+    fn smooth_ballad_detected_as_smooth_while_techno_detected_as_energetic() {
+        let sr = 48_000u32;
+        let mut analyzer = BeatDropAnalyzer::new(sr);
+        let t0 = Instant::now();
+
+        // 1. Simulate 12s of a smooth cinematic ballad (e.g. Billie Eilish "No Time To Die"):
+        //    sustained piano/strings/vocals + gentle swelling bass without rapid drum percussion.
+        let hop_ms = 20usize;
+        let samples_per_chunk = (sr as usize * hop_ms) / 1000;
+        for step in 0..600 {
+            let now = t0 + Duration::from_millis((step * hop_ms) as u64);
+            let t_base = step as f32 * (hop_ms as f32 / 1000.0);
+            let swell = 0.08 + 0.14 * (t_base * 0.45).sin().abs();
+            let chunk: Vec<f32> = (0..samples_per_chunk)
+                .map(|i| {
+                    let t = t_base + i as f32 / sr as f32;
+                    let pad = (2.0 * PI * 220.0 * t).sin() * 0.45
+                        + (2.0 * PI * 330.0 * t).sin() * 0.30
+                        + (2.0 * PI * 82.0 * t).sin() * 0.25;
+                    pad * swell
+                })
+                .collect();
+            analyzer.process_interleaved(&chunk, 1, 1.0, now);
+        }
+        assert_eq!(
+            analyzer.state.vibe,
+            SongVibe::Smooth,
+            "ballad/cinematic swell must be classified as Smooth (smoothness={:.2})",
+            analyzer.state.smoothness
+        );
+        assert!(
+            analyzer.state.smoothness >= 0.72,
+            "expected high smoothness on ballad, got {:.2}",
+            analyzer.state.smoothness
+        );
+
+        // 2. Transition into 12s of 130 BPM Techno (4-on-the-floor kick + snare + 8th hi-hats)
+        let techno_start_ms = 12_020u64;
+        for step in 0..600 {
+            let ms = step * hop_ms;
+            let now = t0 + Duration::from_millis(techno_start_ms + ms as u64);
+            let in_beat_ms = ms % 460; // ~130 BPM
+            let is_kick = in_beat_ms < 40;
+            let is_snare = (ms % 920) >= 460 && (ms % 920) < 500;
+            let is_hat = (ms % 230) >= 100 && (ms % 230) < 120;
+            let chunk: Vec<f32> = (0..samples_per_chunk)
+                .map(|i| {
+                    let t = i as f32 / sr as f32;
+                    let mut s = (2.0 * PI * 260.0 * t).sin() * 0.05;
+                    if is_kick {
+                        s += (2.0 * PI * 60.0 * t).sin() * 0.75;
+                    }
+                    if is_snare {
+                        s += (2.0 * PI * 1450.0 * t).sin() * 0.55;
+                    }
+                    if is_hat {
+                        s += (2.0 * PI * 6500.0 * t).sin() * 0.40;
+                    }
+                    s
+                })
+                .collect();
+            analyzer.process_interleaved(&chunk, 1, 1.0, now);
+        }
+        assert_eq!(
+            analyzer.state.vibe,
+            SongVibe::Energetic,
+            "130 BPM techno beat must be classified as Energetic (smoothness={:.2})",
+            analyzer.state.smoothness
+        );
+        assert!(
+            analyzer.state.smoothness <= 0.30,
+            "expected low smoothness on techno beat, got {:.2}",
+            analyzer.state.smoothness
+        );
+
+        // 3. A brief 1.2s breakdown during techno must NOT falsely flip into Smooth!
+        let breakdown_start_ms = techno_start_ms + 12_020;
+        let quiet_pad = synth_sine(sr, 300.0, hop_ms, 0.08);
+        for step in 0..60 {
+            let now = t0 + Duration::from_millis(breakdown_start_ms + (step * hop_ms) as u64);
+            analyzer.process_interleaved(&quiet_pad, 1, 1.0, now);
+        }
+        assert_ne!(
+            analyzer.state.vibe,
+            SongVibe::Smooth,
+            "brief 1.2s techno breakdown must not prematurely switch into Smooth mode (smoothness={:.2})",
+            analyzer.state.smoothness
+        );
+    }
+
+    #[test]
+    fn mastered_dense_edm_and_halftime_dubstep_stay_energetic_not_smooth() {
+        let sr = 48_000u32;
+        let hop_ms = 20usize;
+        let samples_per_chunk = (sr as usize * hop_ms) / 1000;
+        let t0 = Instant::now();
+
+        // 1. Dense mastered wall-of-sound EDM drop (continuous 0.25 supersaw/bassline bed + drums
+        //    with realistic -14 dB hi-hats and -8 dB snares)
+        let mut edm = BeatDropAnalyzer::new(sr);
+        for step in 0..600 {
+            let ms = step * hop_ms;
+            let now = t0 + Duration::from_millis(ms as u64);
+            let is_kick = (ms % 460) < 40; // ~130 BPM
+            let is_snare = (ms % 920) >= 460 && (ms % 920) < 500;
+            let is_hat = (ms % 230) >= 100 && (ms % 230) < 120;
+            let chunk: Vec<f32> = (0..samples_per_chunk)
+                .map(|i| {
+                    let t = (ms as f32 / 1000.0) + i as f32 / sr as f32;
+                    let bed = (2.0 * PI * 90.0 * t).sin() * 0.14
+                        + (2.0 * PI * 320.0 * t).sin() * 0.16
+                        + (2.0 * PI * 640.0 * t).sin() * 0.12;
+                    let mut s = bed;
+                    if is_kick {
+                        s += (2.0 * PI * 58.0 * t).sin() * 0.45;
+                    }
+                    if is_snare {
+                        s += (2.0 * PI * 1450.0 * t).sin() * 0.22;
+                    }
+                    if is_hat {
+                        s += (2.0 * PI * 6500.0 * t).sin() * 0.10;
+                    }
+                    s
+                })
+                .collect();
+            edm.process_interleaved(&chunk, 1, 1.0, now);
+        }
+        assert_eq!(
+            edm.state.vibe,
+            SongVibe::Energetic,
+            "dense mastered EDM drop must stay Energetic, not flip Smooth (smoothness={:.2})",
+            edm.state.smoothness
+        );
+
+        // 2. 70 BPM half-time Dubstep/Trap (kick every 860ms + heavy snare + rapid hi-hats over wobble sub)
+        let mut dub = BeatDropAnalyzer::new(sr);
+        for step in 0..600 {
+            let ms = step * hop_ms;
+            let now = t0 + Duration::from_millis(ms as u64);
+            let is_kick = (ms % 860) < 40;
+            let is_snare = (ms % 860) >= 420 && (ms % 860) < 460;
+            let is_hat = (ms % 140) < 20;
+            let chunk: Vec<f32> = (0..samples_per_chunk)
+                .map(|i| {
+                    let t = (ms as f32 / 1000.0) + i as f32 / sr as f32;
+                    let wobble = 0.12 + 0.08 * (2.0 * PI * 2.3 * t).sin();
+                    let mut s = (2.0 * PI * 75.0 * t).sin() * wobble
+                        + (2.0 * PI * 280.0 * t).sin() * 0.12;
+                    if is_kick {
+                        s += (2.0 * PI * 55.0 * t).sin() * 0.50;
+                    }
+                    if is_snare {
+                        s += (2.0 * PI * 1500.0 * t).sin() * 0.30;
+                    }
+                    if is_hat {
+                        s += (2.0 * PI * 7000.0 * t).sin() * 0.12;
+                    }
+                    s
+                })
+                .collect();
+            dub.process_interleaved(&chunk, 1, 1.0, now);
+        }
+        assert_ne!(
+            dub.state.vibe,
+            SongVibe::Smooth,
+            "half-time dubstep/trap must never be misclassified as Smooth (smoothness={:.2})",
+            dub.state.smoothness
+        );
+    }
+
+    #[test]
+    fn hardstyle_155_bpm_triggers_overdrive_and_kick_roll_detector() {
+        let sr = 48_000u32;
+        let hop_ms = 20usize;
+        let samples_per_chunk = (sr as usize * hop_ms) / 1000;
+        let t0 = Instant::now();
+        let mut hs = BeatDropAnalyzer::new(sr);
+
+        // 12 seconds of relentless 155 BPM Hardstyle (387ms kick interval -> ~380-400ms on 20ms grid,
+        // distorted sub+mid crunch tok kick + offbeat screech + hi-hats)
+        for step in 0..600 {
+            let ms = step * hop_ms;
+            let now = t0 + Duration::from_millis(ms as u64);
+            let beat_pos = ms % 380; // ~158 BPM
+            let is_kick = beat_pos < 60;
+            let is_screech = (180..240).contains(&beat_pos);
+            let is_hat = (ms % 180) < 20;
+            let chunk: Vec<f32> = (0..samples_per_chunk)
+                .map(|i| {
+                    let t = (ms as f32 / 1000.0) + i as f32 / sr as f32;
+                    let mut s = (2.0 * PI * 180.0 * t).sin() * 0.08;
+                    if is_kick {
+                        s += (2.0 * PI * 58.0 * t).sin() * 0.72
+                            + (2.0 * PI * 310.0 * t).sin() * 0.30
+                            + (2.0 * PI * 1450.0 * t).sin() * 0.22;
+                    }
+                    if is_screech {
+                        s += (2.0 * PI * 1600.0 * t).sin() * 0.42;
+                    }
+                    if is_hat {
+                        s += (2.0 * PI * 6800.0 * t).sin() * 0.25;
+                    }
+                    s
+                })
+                .collect();
+            hs.process_interleaved(&chunk, 1, 1.0, now);
+        }
+        assert_eq!(
+            hs.state.vibe,
+            SongVibe::Overdrive,
+            "155+ BPM Hardstyle climax must trigger Overdrive vibe (rave={:.2}, bpm={:.1}, smooth={:.2})",
+            hs.state.rave_intensity,
+            hs.state.bpm,
+            hs.state.smoothness
+        );
+        assert!(
+            hs.state.rave_intensity >= 0.70,
+            "expected high rave_intensity on Hardstyle, got {:.2}",
+            hs.state.rave_intensity
+        );
+
+        // Now trigger a rapid 1/8th Hardstyle kick-roll (every 200ms)
+        let roll_start_ms = 12_020u64;
+        let mut max_roll = 0.0f32;
+        for step in 0..50 {
+            let ms = step * hop_ms;
+            let now = t0 + Duration::from_millis(roll_start_ms + ms as u64);
+            let is_kick = (ms % 200) < 40;
+            let chunk = if is_kick {
+                synth_sine(sr, 60.0, hop_ms, 0.80)
+            } else {
+                synth_sine(sr, 280.0, hop_ms, 0.05)
+            };
+            hs.process_interleaved(&chunk, 1, 1.0, now);
+            max_roll = max_roll.max(hs.state.kick_roll_env);
+        }
+        assert!(
+            max_roll >= 0.45,
+            "rapid 200ms Hardstyle kick-roll must drive kick_roll_env >= 0.45 (got {:.2})",
+            max_roll
+        );
     }
 }

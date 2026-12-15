@@ -99,16 +99,18 @@ let autoConfig = {
   sensitivity: 1.0,
   autoColorShift: true,
   strobeOnDrops: true,
+  adaptiveSmooth: true,
 };
 let autoConfigGuardUntil = 0;
 let wpConfig = {
   enabled: false,
   style: "concert-stage",
-  brightness: 0.85,
+  brightness: 0.6,
   fps: 30,
   reactToBoom: true,
   pauseOnFullscreen: true,
   spanAllMonitors: true,
+  oledSafe: true,
 };
 let wpConfigGuardUntil = 0;
 let wpPersistTimer = null;
@@ -126,6 +128,7 @@ let lastPlayBtnIsPlaying = null;
 let lastRenderedScene = null;
 let lastRenderedPaletteIdx = null;
 let lastAutoPhase = null;
+let lastAutoVibeKey = null;
 let lastAutoBpm = null;
 let lastAutoDrops = null;
 let lastAutoDeviceText = null;
@@ -198,6 +201,7 @@ const wpFpsVal = document.getElementById("wpFpsVal");
 const wpSpanToggle = document.getElementById("wpSpanToggle");
 const wpBoomToggle = document.getElementById("wpBoomToggle");
 const wpFullscreenToggle = document.getElementById("wpFullscreenToggle");
+const wpOledToggle = document.getElementById("wpOledToggle");
 const wpErrorBox = document.getElementById("wpErrorBox");
 
 // Stage & Multi-Device DOM
@@ -267,6 +271,7 @@ const rpSmoothWash = document.getElementById("rpSmoothWash");
 const autoDeviceLabel = document.getElementById("autoDeviceLabel");
 const phaseHero = document.getElementById("phaseHero");
 const autoPhaseText = document.getElementById("autoPhaseText");
+const autoVibe = document.getElementById("autoVibe");
 const autoBpm = document.getElementById("autoBpm");
 const autoDropCount = document.getElementById("autoDropCount");
 const ledKick = document.getElementById("ledKick");
@@ -283,6 +288,7 @@ const autoMasterBtn = document.getElementById("autoMasterBtn");
 const autoSensSlider = document.getElementById("autoSensSlider");
 const autoSensVal = document.getElementById("autoSensVal");
 const autoColorToggle = document.getElementById("autoColorToggle");
+const autoSmoothToggle = document.getElementById("autoSmoothToggle");
 const autoStrobeToggle = document.getElementById("autoStrobeToggle");
 
 const mediaBadge = document.getElementById("mediaBadge");
@@ -863,6 +869,7 @@ function applyAutoTelemetry(a) {
     autoConfig.sensitivity = a.sensitivity;
     autoConfig.autoColorShift = a.autoColorShift;
     autoConfig.strobeOnDrops = a.strobeOnDrops;
+    autoConfig.adaptiveSmooth = a.adaptiveSmooth !== false;
 
     if (document.activeElement !== autoSensSlider) {
       const pct = Math.round((a.sensitivity || 1) * 100);
@@ -870,12 +877,17 @@ function applyAutoTelemetry(a) {
       autoSensVal.textContent = `${pct}%`;
     }
     autoColorToggle.checked = Boolean(a.autoColorShift);
+    autoSmoothToggle.checked = a.adaptiveSmooth !== false;
     autoStrobeToggle.checked = Boolean(a.strobeOnDrops);
   }
 
   const quickText = a.enabled
     ? a.active
-      ? `AUTO: ${String(a.phase || "AN").toUpperCase()}`
+      ? a.adaptiveSmooth !== false && a.vibe === "smooth" && a.phase !== "silence"
+        ? "AUTO: SMOOTH"
+        : a.vibe === "overdrive" && a.style !== "ambient" && a.phase !== "silence"
+        ? "AUTO: RAVE!!"
+        : `AUTO: ${String(a.phase || "AN").toUpperCase()}`
       : "AUTO: BEREIT"
     : "AUTO: AUS";
   if (quickText !== lastQuickAutoText) {
@@ -929,6 +941,22 @@ function applyAutoTelemetry(a) {
     };
     autoPhaseText.textContent = phaseLabels[phase] || phase.toUpperCase();
     phaseHero.className = `phase-hero phase-${phase}`;
+  }
+
+  const vibe = a.phase === "silence" ? "idle" : a.vibe || "balanced";
+  const adaptiveOn = a.adaptiveSmooth !== false;
+  const vibeKey = `${vibe}:${adaptiveOn}`;
+  if (vibeKey !== lastAutoVibeKey) {
+    lastAutoVibeKey = vibeKey;
+    const vibeLabels = {
+      idle: "--",
+      smooth: "SMOOTH",
+      balanced: "DYNAMIK",
+      energetic: "ENERGY",
+      overdrive: "HARDSTYLE",
+    };
+    autoVibe.textContent = vibeLabels[vibe] || "--";
+    autoVibe.className = `phase-stat-val vibe-${vibe}${!adaptiveOn && vibe === "smooth" ? " vibe-bypassed" : ""}`;
   }
 
   const bpmStr = a.bpm > 0 ? String(Math.round(a.bpm)) : "--";
@@ -1308,6 +1336,11 @@ autoSensSlider.addEventListener("input", () => {
 autoColorToggle.addEventListener("change", () => {
   autoColorToggle.blur();
   autoConfig.autoColorShift = autoColorToggle.checked;
+  pushAutoConfig();
+});
+autoSmoothToggle.addEventListener("change", () => {
+  autoSmoothToggle.blur();
+  autoConfig.adaptiveSmooth = autoSmoothToggle.checked;
   pushAutoConfig();
 });
 autoStrobeToggle.addEventListener("change", () => {
@@ -2241,7 +2274,7 @@ stageTestBoomBtn.addEventListener("click", () => {
 // ---------------------------------------------------------------------------
 
 function syncWallpaperControlsFromConfig() {
-  const pct = Math.round((wpConfig.brightness ?? 0.85) * 100);
+  const pct = Math.round((wpConfig.brightness ?? 0.6) * 100);
   if (document.activeElement !== wpBrightSlider) {
     wpBrightSlider.value = String(pct);
     wpBrightVal.textContent = `${pct}%`;
@@ -2250,6 +2283,7 @@ function syncWallpaperControlsFromConfig() {
     wpFpsSlider.value = String(wpConfig.fps || 30);
     wpFpsVal.textContent = String(wpConfig.fps || 30);
   }
+  wpOledToggle.checked = wpConfig.oledSafe !== false;
   wpSpanToggle.checked = Boolean(wpConfig.spanAllMonitors);
   wpBoomToggle.checked = Boolean(wpConfig.reactToBoom);
   wpFullscreenToggle.checked = Boolean(wpConfig.pauseOnFullscreen);
@@ -2272,6 +2306,8 @@ function applyWallpaperTelemetry(ws) {
   const quickText = effEnabled
     ? ws.pausedFullscreen
       ? "WP: PAUSE"
+      : ws.oledSleeping
+      ? "WP: OLED"
       : "WP: AN"
     : "WP: AUS";
   if (quickText !== lastWpQuickText) {
@@ -2294,8 +2330,10 @@ function applyWallpaperTelemetry(ws) {
   const statusLabel = effEnabled
     ? ws.pausedFullscreen
       ? `Pausiert (Vollbild erkannt) • ${ws.backendMode || ""}`
+      : ws.oledSleeping
+      ? `OLED-Ruhe (#000000 bei Stille) • ${ws.backendMode || ""}`
       : ws.active
-      ? `LIVE • ${ws.virtualWidth}×${ws.virtualHeight} • ${ws.backendMode || ""}`
+      ? `LIVE${wpConfig.oledSafe !== false ? " (OLED-Safe)" : ""} • ${ws.virtualWidth}×${ws.virtualHeight} • ${ws.backendMode || ""}`
       : "Starte Desktop-Ebene..."
     : `Inaktiv (${(ws.monitors || []).length} Monitor${(ws.monitors || []).length === 1 ? "" : "e"} bereit)`;
   if (statusLabel !== lastWpStatusText) {
@@ -2424,9 +2462,10 @@ wpFpsSlider.addEventListener("input", () => {
   pushWallpaperConfig(false);
   scheduleWallpaperPersist();
 });
-[wpSpanToggle, wpBoomToggle, wpFullscreenToggle].forEach((cb) => {
+[wpOledToggle, wpSpanToggle, wpBoomToggle, wpFullscreenToggle].forEach((cb) => {
   cb.addEventListener("change", () => {
     cb.blur();
+    wpConfig.oledSafe = wpOledToggle.checked;
     wpConfig.spanAllMonitors = wpSpanToggle.checked;
     wpConfig.reactToBoom = wpBoomToggle.checked;
     wpConfig.pauseOnFullscreen = wpFullscreenToggle.checked;
@@ -2571,6 +2610,7 @@ async function init() {
   autoSensSlider.value = String(Math.round((autoConfig.sensitivity || 1) * 100));
   autoSensVal.textContent = `${Math.round((autoConfig.sensitivity || 1) * 100)}%`;
   autoColorToggle.checked = Boolean(autoConfig.autoColorShift);
+  autoSmoothToggle.checked = autoConfig.adaptiveSmooth !== false;
   autoStrobeToggle.checked = Boolean(autoConfig.strobeOnDrops);
 
   ipInput.value = config.ip;

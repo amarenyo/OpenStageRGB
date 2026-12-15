@@ -1,4 +1,4 @@
-use crate::auto_mode::MusicalPhase;
+use crate::auto_mode::{smooth_calm_factor, MusicalPhase};
 use crate::state::{Palette, Rgb, PALETTES};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::TAU;
@@ -29,6 +29,7 @@ pub struct WallpaperConfig {
     pub react_to_boom: bool,
     pub pause_on_fullscreen: bool,
     pub span_all_monitors: bool,
+    pub oled_safe: bool,
 }
 
 impl Default for WallpaperConfig {
@@ -36,11 +37,12 @@ impl Default for WallpaperConfig {
         Self {
             enabled: false,
             style: WallpaperStyle::ConcertStage,
-            brightness: 0.85,
+            brightness: 0.60,
             fps: 30,
             react_to_boom: true,
             pause_on_fullscreen: true,
             span_all_monitors: true,
+            oled_safe: true,
         }
     }
 }
@@ -50,11 +52,91 @@ impl WallpaperConfig {
         self.brightness = if self.brightness.is_finite() {
             self.brightness.clamp(0.10, 1.0)
         } else {
-            0.85
+            0.60
         };
         self.fps = self.fps.clamp(15, 60);
         self
     }
+}
+
+/// Smooth, non-repeating multi-axis drift & luminance envelope for 100% OLED burn-in protection.
+/// Computed in `f64` so long uptimes (days/weeks) never suffer float precision loss or wrap jumps.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OledMotion {
+    pub drift_x: f32,
+    pub drift_y: f32,
+    pub sun_dx: f32,
+    pub grid_x_shift: f32,
+    pub col_shift: f32,
+    pub seg_shift: f32,
+    pub star_shift_x: f32,
+    pub star_shift_y: f32,
+    pub beam_drift: [f32; 6],
+    pub fade: f32,
+    pub oled_safe: bool,
+}
+
+impl OledMotion {
+    pub fn compute(elapsed_s: f64, fade: f32, oled_safe: bool) -> Self {
+        let f = if oled_safe { fade.clamp(0.0, 1.0) } else { 1.0 };
+        if !oled_safe {
+            return Self {
+                drift_x: 0.0,
+                drift_y: 0.0,
+                sun_dx: 0.0,
+                grid_x_shift: 0.0,
+                col_shift: 0.0,
+                seg_shift: 0.0,
+                star_shift_x: 0.0,
+                star_shift_y: 0.0,
+                beam_drift: [0.0; 6],
+                fade: f,
+                oled_safe: false,
+            };
+        }
+        let t = elapsed_s.max(0.0);
+        let drift_x = ((t * 0.073).sin() * 0.020 + (t * 0.031).cos() * 0.012) as f32;
+        let drift_y = ((t * 0.059).cos() * 0.024 + (t * 0.023).sin() * 0.014) as f32;
+        let sun_dx = ((t * 0.047).sin() * 0.11 + (t * 0.019).cos() * 0.04) as f32;
+        let grid_x_shift = ((t * 0.067).sin() * 3.0 + (t * 0.029).cos() * 1.6) as f32;
+        let col_shift = ((t * 0.083).sin() * 2.2 + (t * 0.037).cos() * 1.1) as f32;
+        let seg_shift = ((t * 0.097).cos() * 2.4 + (t * 0.041).sin() * 1.2) as f32;
+        let star_shift_x = ((t * 0.033).sin() * 4.0 + (t * 0.013).cos() * 2.5) as f32;
+        let star_shift_y = ((t * 0.027).cos() * 3.0 + (t * 0.011).sin() * 1.8) as f32;
+        let mut beam_drift = [0.0f32; 6];
+        for (i, slot) in beam_drift.iter_mut().enumerate() {
+            let fi = i as f64;
+            *slot = ((t * (0.071 + fi * 0.013) + fi * 1.17).sin() * 0.085
+                + (t * (0.029 + fi * 0.007) + fi * 0.73).cos() * 0.025) as f32;
+        }
+        Self {
+            drift_x,
+            drift_y,
+            sun_dx,
+            grid_x_shift,
+            col_shift,
+            seg_shift,
+            star_shift_x,
+            star_shift_y,
+            beam_drift,
+            fade: f,
+            oled_safe: true,
+        }
+    }
+}
+
+/// Returns true when the live frame has zero audio/cue activity so OLED sleep can gently
+/// fade the desktop to pure `#000000` black.
+pub fn is_frame_oled_silent(frame: &WallpaperFrame) -> bool {
+    frame.phase == MusicalPhase::Silence
+        && frame.sub_level < 0.015
+        && frame.low_mid_level < 0.015
+        && frame.snare_level < 0.015
+        && frame.hat_level < 0.015
+        && frame.flash_env < 0.01
+        && frame.buildup_tension < 0.02
+        && frame.drop_age_s.is_none()
+        && frame.boom_age_s.is_none()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -78,6 +160,7 @@ pub struct WallpaperStatus {
     pub enabled: bool,
     pub active: bool,
     pub paused_fullscreen: bool,
+    pub oled_sleeping: bool,
     pub backend_mode: String,
     pub virtual_width: i32,
     pub virtual_height: i32,
@@ -105,6 +188,11 @@ pub struct WallpaperFrame {
     pub phase: MusicalPhase,
     pub kick_count: u64,
     pub snare_count: u64,
+    pub smoothness: f32,
+    pub rave_intensity: f32,
+    pub kick_roll_env: f32,
+    pub manual_drop: bool,
+    pub manual_boom: bool,
 }
 
 impl Default for WallpaperFrame {
@@ -127,6 +215,11 @@ impl Default for WallpaperFrame {
             phase: MusicalPhase::Silence,
             kick_count: 0,
             snare_count: 0,
+            smoothness: 0.0,
+            rave_intensity: 0.0,
+            kick_roll_env: 0.0,
+            manual_drop: false,
+            manual_boom: false,
         }
     }
 }
@@ -325,6 +418,7 @@ pub fn render_wallpaper_buffer(
     frame: &WallpaperFrame,
     cfg: &WallpaperConfig,
     continuous_phase: f32,
+    oled: OledMotion,
     virt_rect: (i32, i32, i32, i32),
     monitors: &[MonitorInfo],
     bw: usize,
@@ -337,7 +431,7 @@ pub fn render_wallpaper_buffer(
         buf.resize(needed, 0);
     }
 
-    if frame.blackout {
+    if frame.blackout || (oled.oled_safe && oled.fade <= 0.001) {
         for chunk in buf.chunks_exact_mut(4) {
             chunk[0] = 0;
             chunk[1] = 0;
@@ -347,7 +441,7 @@ pub fn render_wallpaper_buffer(
         return;
     }
 
-    let bri = cfg.brightness.clamp(0.10, 1.0);
+    let bri = cfg.brightness.clamp(0.10, 1.0) * if oled.oled_safe { oled.fade.clamp(0.0, 1.0) } else { 1.0 };
     let pal_pri = rgb_f32(frame.palette.primary);
     let pal_sec = rgb_f32(frame.palette.secondary);
     let pal_acc = rgb_f32(frame.palette.accent);
@@ -386,49 +480,65 @@ pub fn render_wallpaper_buffer(
     }
 
     let t = continuous_phase;
+    let calm = smooth_calm_factor(frame.smoothness);
+    let rave = (frame.rave_intensity.clamp(0.0, 1.0)) * (1.0 - calm);
+    let kick_roll = (frame.kick_roll_env.clamp(0.0, 1.0)) * (1.0 - calm);
+    let beat_in_bar = frame.kick_count % 4;
     let sub = frame.sub_level.clamp(0.0, 1.0);
     let low_mid = frame.low_mid_level.clamp(0.0, 1.0);
-    let snare = frame.snare_level.clamp(0.0, 1.0);
-    let hat = frame.hat_level.clamp(0.0, 1.0);
-    let kick_e = frame.kick_env.clamp(0.0, 1.0);
-    let snare_e = frame.snare_env.clamp(0.0, 1.0);
-    let hat_e = frame.hat_env.clamp(0.0, 1.0);
+    let snare = frame.snare_level.clamp(0.0, 1.0) * (1.0 - calm * 0.65);
+    let hat = frame.hat_level.clamp(0.0, 1.0) * (1.0 - calm * 0.65);
+    let kick_e = frame.kick_env.clamp(0.0, 1.0) * (1.0 - calm * 0.55);
+    let snare_e = frame.snare_env.clamp(0.0, 1.0) * (1.0 - calm * 0.80);
+    let hat_e = frame.hat_env.clamp(0.0, 1.0) * (1.0 - calm * 0.75);
     let flash_e = frame.flash_env.clamp(0.0, 1.0);
-    let tension = frame.buildup_tension.clamp(0.0, 1.0);
+    let tension = frame.buildup_tension.clamp(0.0, 1.0) * (1.0 - calm * 0.70);
 
-    // Volumetric arena laser beam parameters (fan across entire multi-monitor span)
-    let kick_nudge = (frame.kick_count.wrapping_mul(3) % 7) as f32 * 0.14;
-    let beam_origins: [f32; 4] = [0.16, 0.39, 0.61, 0.84];
+    // Volumetric arena laser beam parameters (gliding origins in OLED-safe mode prevent top-edge hotspots!)
+    let kick_nudge = (frame.kick_count.wrapping_mul(3) % 7) as f32 * (0.14 + rave * 0.10) * (1.0 - calm);
+    let beam_origins: [f32; 4] = [
+        (0.16 + oled.beam_drift[0]).clamp(0.04, 0.96),
+        (0.39 + oled.beam_drift[1]).clamp(0.04, 0.96),
+        (0.61 + oled.beam_drift[2]).clamp(0.04, 0.96),
+        (0.84 + oled.beam_drift[3]).clamp(0.04, 0.96),
+    ];
     let beam_slopes: [f32; 4] = [
-        (t * 0.95 + kick_nudge).sin() * 0.42,
-        (t * -1.25 + 1.1).sin() * 0.46,
-        (t * 1.15 + 2.3).sin() * 0.46,
-        (t * -0.90 + kick_nudge + 3.4).sin() * 0.42,
+        (t * 0.95 + kick_nudge).sin() * (0.42 + rave * 0.14),
+        (t * -1.25 + 1.1).sin() * (0.46 + rave * 0.14),
+        (t * 1.15 + 2.3).sin() * (0.46 + rave * 0.14),
+        (t * -0.90 + kick_nudge + 3.4).sin() * (0.42 + rave * 0.14),
     ];
     let phase_boost = match frame.phase {
-        MusicalPhase::Drop => 1.35,
+        MusicalPhase::Drop => 1.35 + rave * 0.25,
         MusicalPhase::Chill | MusicalPhase::Silence => 0.65,
-        _ => 1.0,
+        _ => 1.0 + rave * 0.15,
     };
     let snare_parity = (frame.snare_count % 2) as usize;
     let laser_intensity =
-        ((0.30 + hat_e * 0.65 + snare_e * 0.55 + sub * 0.30) * phase_boost).clamp(0.20, 1.30);
+        (((0.30 + hat_e * 0.65 + snare_e * 0.55 + sub * 0.30 + kick_roll * 0.45) * phase_boost)
+            * (1.0 - calm * 0.42))
+            .clamp(0.18, 1.50);
 
-    // Expanding Drop shockwave ring across entire virtual desktop
+    // Expanding Drop shockwave ring across entire virtual desktop (manual Drop bypasses smooth calm!)
+    let drop_calm = if frame.manual_drop { 0.0 } else { calm };
     let (drop_rad, drop_env) = match frame.drop_age_s {
-        Some(dt) if dt >= 0.0 && dt < 0.95 => (dt * 1.35, (-dt * 3.4).exp()),
+        Some(dt) if dt >= 0.0 && dt < 0.95 => {
+            (dt * 1.35, (-dt * 3.4).exp() * (1.0 - drop_calm * 0.58))
+        }
         _ => (0.0, 0.0),
     };
 
-    // 100% pure white BUUM! flash envelope
+    // BUUM! flash envelope (manual Test BUUM! bypasses smooth calm; ABL-capped in OLED-safe mode)
+    let boom_calm = if frame.manual_boom { 0.0 } else { calm };
     let boom_env = if cfg.react_to_boom {
         match frame.boom_age_s {
             Some(dt) if dt >= 0.0 && dt < 0.42 => {
-                if dt < 0.085 {
+                let raw = if dt < 0.085 {
                     1.0
                 } else {
                     (-(dt - 0.085) * 9.5).exp().clamp(0.0, 1.0)
-                }
+                };
+                raw * (1.0 - boom_calm * 0.85)
             }
             _ => 0.0,
         }
@@ -442,13 +552,15 @@ pub fn render_wallpaper_buffer(
         let num_cols = 40.0f32;
         for x in 0..bw {
             let u = x as f32 * inv_w;
-            let c_idx = (u * num_cols).floor();
-            let frac = (u * num_cols).fract();
-            let in_bar = if frac > 0.14 && frac < 0.86 { 1.0 } else { 0.15 };
-            let st = scratch.strip_rgb[x];
+            let col_pos = u * num_cols + oled.col_shift;
+            let c_idx = col_pos.floor();
+            let frac = col_pos.rem_euclid(1.0);
+            let in_bar = if frac > 0.14 && frac < 0.86 { 1.0 } else { if oled.oled_safe { 0.0 } else { 0.15 } };
+            let bar_u = ((c_idx + 0.5 - oled.col_shift) / num_cols).clamp(0.0, 1.0);
+            let st = sample_stage_zone(&frame.stage_zones, bar_u);
             let lum = st.0.max(st.1).max(st.2);
-            let wave = ((c_idx * 0.42 - t * 2.1).sin() * 0.5 + 0.5) * 0.35;
-            let dist_c = (u - 0.5).abs() * 2.0;
+            let wave = ((c_idx * 0.42 - t * 2.1).sin() * 0.5 + 0.5) * 0.30;
+            let dist_c = (bar_u - 0.5).abs() * 2.0;
             let band = if dist_c < 0.35 {
                 sub * 0.72 + kick_e * 0.35
             } else if dist_c < 0.70 {
@@ -456,7 +568,9 @@ pub fn render_wallpaper_buffer(
             } else {
                 hat * 0.65 + hat_e * 0.45 + snare * 0.25
             };
-            let h = ((0.10 + lum * 0.45 + band * 0.55 + wave * 0.35) * in_bar).clamp(0.04, 0.96);
+            let min_h = if oled.oled_safe { 0.02 } else { 0.10 };
+            let h = ((min_h + lum * 0.45 + band * 0.55 + wave * (0.24 + band * 0.14)) * in_bar)
+                .clamp(if oled.oled_safe { 0.0 } else { 0.04 }, 0.94);
             scratch.col_heights.push((h, in_bar));
         }
     }
@@ -473,21 +587,34 @@ pub fn render_wallpaper_buffer(
 
             let mut col = match cfg.style {
                 WallpaperStyle::ConcertStage => {
-                    let haze_v = 0.22 + 0.55 * v * v;
-                    let mut c = (
-                        0.015 + st.0 * haze_v * 0.68,
-                        0.020 + st.1 * haze_v * 0.68,
-                        0.035 + st.2 * haze_v * 0.68,
-                    );
+                    let mut c = if oled.oled_safe {
+                        // True OLED #000000 background: only gently undulating floor haze glows
+                        let floor_y = 0.88 + (u * TAU * 1.3 - t * 0.45).sin() * 0.04 + oled.drift_y;
+                        let floor_band = (1.0 - (v - floor_y).abs() * 4.5).clamp(0.0, 1.0);
+                        let glow = floor_band * floor_band * (0.18 + sub * 0.50 + kick_e * 0.38);
+                        (st.0 * glow, st.1 * glow, st.2 * glow)
+                    } else {
+                        let haze_v = 0.22 + 0.55 * v * v;
+                        let base = (
+                            0.015 + st.0 * haze_v * 0.68,
+                            0.020 + st.1 * haze_v * 0.68,
+                            0.035 + st.2 * haze_v * 0.68,
+                        );
+                        let bottom_glow = (v * v * v) * (0.25 + sub * 0.55 + kick_e * 0.45);
+                        add_scaled(base, st, bottom_glow)
+                    };
 
-                    let bottom_glow = (v * v * v) * (0.25 + sub * 0.55 + kick_e * 0.45);
-                    c = add_scaled(c, st, bottom_glow);
-
-                    let top_fade = (1.0 - v * 0.55).clamp(0.2, 1.0);
+                    let v_beam = if oled.oled_safe { v + 0.14 } else { v };
+                    let edge_fade = if oled.oled_safe {
+                        (v / 0.08).clamp(0.0, 1.0) * ((1.0 - v) / 0.06).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    let top_fade = (1.0 - v * 0.55).clamp(0.2, 1.0) * edge_fade;
                     for b_idx in 0..4 {
-                        let beam_x = beam_origins[b_idx] + beam_slopes[b_idx] * v;
+                        let beam_x = beam_origins[b_idx] + beam_slopes[b_idx] * v_beam;
                         let dist = (u - beam_x).abs();
-                        let width = 0.009 + v * 0.022;
+                        let width = 0.009 + v_beam * 0.022;
                         if dist < width {
                             let core = 1.0 - dist / width;
                             let glow = core * core * top_fade * laser_intensity;
@@ -516,27 +643,56 @@ pub fn render_wallpaper_buffer(
                             c = add_scaled(c, (1.0, 1.0, 1.0), ring * drop_env * 0.95);
                         }
                     }
+
+                    // Hardstyle Overdrive: kick-synced bar-downbeat pulse ring + alternating L/R edge slams!
+                    if rave > 0.25 && (kick_e > 0.08 || kick_roll > 0.15) {
+                        if beat_in_bar == 0 && kick_e > 0.08 {
+                            let krad = (1.0 - kick_e) * 1.15;
+                            let dx = (u - 0.5) * 1.8;
+                            let dy = (v - 0.52) * 1.0;
+                            let r = (dx * dx + dy * dy).sqrt();
+                            let kring = (1.0 - (r - krad).abs() * 7.5).clamp(0.0, 1.0);
+                            c = add_scaled(c, pal_acc, kring * kick_e * rave * 0.85);
+                        } else if (beat_in_bar == 1 || beat_in_bar == 3) && kick_e > 0.10 {
+                            let side_dist = if beat_in_bar == 1 { u } else { 1.0 - u };
+                            let slam = (1.0 - side_dist * 3.8).clamp(0.0, 1.0).powf(2.0);
+                            c = add_scaled(c, pal_sec, slam * kick_e * rave * 0.65);
+                        }
+                    }
                     c
                 }
 
                 WallpaperStyle::NeonHorizon => {
-                    let horizon_y = 0.55f32;
+                    let horizon_y = if oled.oled_safe {
+                        (0.52 + oled.drift_y * 2.2 + (u * 4.2 + t * 0.18).sin() * 0.015)
+                            .clamp(0.36, 0.66)
+                    } else {
+                        0.55f32
+                    };
                     if v <= horizon_y {
-                        let near_h = (v / horizon_y).powf(2.4);
-                        let mut c = (
-                            0.012 + pal_pri.0 * 0.14 + st.0 * near_h * 0.72,
-                            0.015 + pal_pri.1 * 0.14 + st.1 * near_h * 0.72,
-                            0.032 + pal_pri.2 * 0.16 + st.2 * near_h * 0.72,
-                        );
+                        let near_h = (v / horizon_y).powf(2.6);
+                        let mut c = if oled.oled_safe {
+                            let g = near_h * 0.36;
+                            (st.0 * g, st.1 * g, st.2 * g)
+                        } else {
+                            (
+                                0.012 + pal_pri.0 * 0.14 + st.0 * near_h * 0.72,
+                                0.015 + pal_pri.1 * 0.14 + st.1 * near_h * 0.72,
+                                0.032 + pal_pri.2 * 0.16 + st.2 * near_h * 0.72,
+                            )
+                        };
                         let h_band = (1.0 - (horizon_y - v) * 16.0).clamp(0.0, 1.0);
+                        let h_gain = if oled.oled_safe { 0.32 } else { 0.45 };
                         c = add_scaled(
                             c,
                             pal_acc,
-                            h_band * h_band * (0.45 + sub * 0.55 + kick_e * 0.4),
+                            h_band * h_band * (h_gain + sub * 0.45 + kick_e * 0.35),
                         );
 
+                        let pivot_x = 0.5 + oled.sun_dx;
                         for b_idx in 0..2 {
-                            let beam_x = 0.5 + beam_slopes[b_idx] * (1.0 - v / horizon_y) * 1.4;
+                            let beam_x =
+                                pivot_x + beam_slopes[b_idx] * (1.0 - v / horizon_y) * 1.4;
                             let dist = (u - beam_x).abs();
                             let w = 0.012 + (1.0 - v / horizon_y) * 0.028;
                             if dist < w {
@@ -548,21 +704,25 @@ pub fn render_wallpaper_buffer(
                     } else {
                         let depth = ((v - horizon_y) / (1.0 - horizon_y)).max(0.015);
                         let inv_z = 1.0 / depth;
-                        let gx = (u - 0.5) * inv_z * 5.2;
+                        let gx = (u - 0.5) * inv_z * 5.2 + oled.grid_x_shift;
                         let gz = inv_z * 1.8 - t * 2.2;
-                        let line_x = (1.0 - (gx.fract().abs().min(1.0 - gx.fract().abs())) * 16.0)
-                            .clamp(0.0, 1.0);
-                        let line_z = (1.0 - (gz.fract().abs().min(1.0 - gz.fract().abs())) * 14.0)
-                            .clamp(0.0, 1.0);
-                        // Soften far-horizon grid fade near depth < 0.10 to prevent moiré shimmering
+                        let gx_f = gx.rem_euclid(1.0);
+                        let gz_f = gz.rem_euclid(1.0);
+                        let line_x = (1.0 - gx_f.min(1.0 - gx_f) * 16.0).clamp(0.0, 1.0);
+                        let line_z = (1.0 - gz_f.min(1.0 - gz_f) * 14.0).clamp(0.0, 1.0);
                         let anti_alias = (depth / 0.10).clamp(0.0, 1.0);
                         let grid = line_x.max(line_z) * depth.sqrt() * anti_alias;
                         let h_glow = (1.0 - depth * 4.5).clamp(0.0, 1.0);
-                        let mut c = (
-                            0.012 + st.0 * (0.14 + h_glow * 0.55),
-                            0.012 + st.1 * (0.14 + h_glow * 0.55),
-                            0.026 + st.2 * (0.16 + h_glow * 0.55),
-                        );
+                        let mut c = if oled.oled_safe {
+                            let g = h_glow * 0.32;
+                            (st.0 * g, st.1 * g, st.2 * g)
+                        } else {
+                            (
+                                0.012 + st.0 * (0.14 + h_glow * 0.55),
+                                0.012 + st.1 * (0.14 + h_glow * 0.55),
+                                0.026 + st.2 * (0.16 + h_glow * 0.55),
+                            )
+                        };
                         c = add_scaled(c, st, grid * (0.55 + sub * 0.45 + kick_e * 0.35));
                         c = add_scaled(c, pal_acc, grid * snare_e * 0.5);
                         c
@@ -570,19 +730,26 @@ pub fn render_wallpaper_buffer(
                 }
 
                 WallpaperStyle::AuroraRibbon => {
-                    let wave1 = 0.42 + (u * TAU * 1.15 - t * 0.55).sin() * (0.14 + sub * 0.08);
-                    let wave2 = 0.58 + (u * TAU * 1.65 + t * 0.42).cos() * (0.12 + low_mid * 0.08);
-                    let wave3 = 0.50 + (u * TAU * 2.40 - t * 0.85).sin() * (0.08 + snare * 0.06);
+                    let cy1 = 0.42 + oled.drift_y * 2.8;
+                    let cy2 = 0.58 - oled.drift_y * 2.4;
+                    let cy3 = 0.50 + oled.drift_x * 3.0;
+                    let wave1 = cy1 + (u * TAU * 1.15 - t * 0.55).sin() * (0.14 + sub * 0.08);
+                    let wave2 = cy2 + (u * TAU * 1.65 + t * 0.42).cos() * (0.12 + low_mid * 0.08);
+                    let wave3 = cy3 + (u * TAU * 2.40 - t * 0.85).sin() * (0.08 + snare * 0.06);
 
                     let r1 = (1.0 - (v - wave1).abs() * 4.2).clamp(0.0, 1.0).powf(2.0);
                     let r2 = (1.0 - (v - wave2).abs() * 4.8).clamp(0.0, 1.0).powf(2.0);
                     let r3 = (1.0 - (v - wave3).abs() * 7.5).clamp(0.0, 1.0).powf(2.2);
 
-                    let mut c = (
-                        0.012 + st.0 * 0.16,
-                        0.016 + st.1 * 0.16,
-                        0.028 + st.2 * 0.18,
-                    );
+                    let mut c = if oled.oled_safe {
+                        (0.0, 0.0, 0.0)
+                    } else {
+                        (
+                            0.012 + st.0 * 0.16,
+                            0.016 + st.1 * 0.16,
+                            0.028 + st.2 * 0.18,
+                        )
+                    };
                     c = add_scaled(c, st, r1 * (0.72 + kick_e * 0.35));
                     c = add_scaled(c, pal_sec, r2 * (0.58 + low_mid * 0.35));
                     c = add_scaled(c, pal_acc, r3 * (0.35 + snare_e * 0.55 + hat_e * 0.45));
@@ -595,12 +762,16 @@ pub fn render_wallpaper_buffer(
                 WallpaperStyle::SpectrumBeams => {
                     let (bar_h, in_bar) = scratch.col_heights[x];
                     let from_bottom = 1.0 - v;
-                    let mut c = (
-                        0.010 + st.0 * 0.10,
-                        0.014 + st.1 * 0.10,
-                        0.024 + st.2 * 0.12,
-                    );
-                    if from_bottom <= bar_h {
+                    let mut c = if oled.oled_safe {
+                        (0.0, 0.0, 0.0)
+                    } else {
+                        (
+                            0.010 + st.0 * 0.10,
+                            0.014 + st.1 * 0.10,
+                            0.024 + st.2 * 0.12,
+                        )
+                    };
+                    if from_bottom <= bar_h && bar_h > 0.005 {
                         let grad = 0.45 + 0.55 * (from_bottom / bar_h.max(0.05));
                         c = add_scaled(c, st, grad * in_bar * 0.92);
                         let cap = (1.0 - (bar_h - from_bottom) * 18.0).clamp(0.0, 1.0);
@@ -609,9 +780,9 @@ pub fn render_wallpaper_buffer(
                             pal_acc,
                             cap * in_bar * (0.55 + hat_e * 0.45 + snare_e * 0.45),
                         );
-                    } else {
+                    } else if bar_h > 0.01 {
                         let halo = (1.0 - (from_bottom - bar_h) * 6.0).clamp(0.0, 1.0);
-                        c = add_scaled(c, st, halo * halo * 0.28);
+                        c = add_scaled(c, st, halo * halo * 0.24);
                     }
                     c
                 }
@@ -619,31 +790,75 @@ pub fn render_wallpaper_buffer(
 
             // Live SPACE / Timeline Flash blinder surge across ALL monitors
             if flash_e > 0.02 {
-                let fcol = (
-                    pal_acc.0 * 0.25 + 0.75,
-                    pal_acc.1 * 0.25 + 0.75,
-                    pal_acc.2 * 0.25 + 0.75,
-                );
-                col = (
-                    col.0 + (fcol.0 - col.0) * flash_e * 0.92,
-                    col.1 + (fcol.1 - col.1) * flash_e * 0.92,
-                    col.2 + (fcol.2 - col.2) * flash_e * 0.92,
-                );
+                if oled.oled_safe {
+                    // ABL-friendly tinted burst (avoids harsh 100% full-panel white spikes on OLED)
+                    let fcol = (
+                        (pal_acc.0 * 0.45 + 0.55) * 0.62,
+                        (pal_acc.1 * 0.45 + 0.55) * 0.62,
+                        (pal_acc.2 * 0.45 + 0.55) * 0.62,
+                    );
+                    let w = flash_e * 0.78;
+                    col = (
+                        col.0 + (fcol.0 - col.0) * w,
+                        col.1 + (fcol.1 - col.1) * w,
+                        col.2 + (fcol.2 - col.2) * w,
+                    );
+                } else {
+                    let fcol = (
+                        pal_acc.0 * 0.25 + 0.75,
+                        pal_acc.1 * 0.25 + 0.75,
+                        pal_acc.2 * 0.25 + 0.75,
+                    );
+                    col = (
+                        col.0 + (fcol.0 - col.0) * flash_e * 0.92,
+                        col.1 + (fcol.1 - col.1) * flash_e * 0.92,
+                        col.2 + (fcol.2 - col.2) * flash_e * 0.92,
+                    );
+                }
             }
 
-            // Massive 100% pure white BUUM! flash across ALL monitors
+            // Massive BUUM! flash across ALL monitors (ABL-safe tinted cap in OLED-safe mode)
             if boom_env > 0.01 {
-                col = (
-                    col.0 + (1.0 - col.0) * boom_env,
-                    col.1 + (1.0 - col.1) * boom_env,
-                    col.2 + (1.0 - col.2) * boom_env,
-                );
+                if oled.oled_safe {
+                    let bcol = (
+                        (pal_acc.0 * 0.35 + 0.65) * 0.64,
+                        (pal_acc.1 * 0.35 + 0.65) * 0.64,
+                        (pal_acc.2 * 0.35 + 0.65) * 0.64,
+                    );
+                    col = (
+                        col.0 + (bcol.0 - col.0) * boom_env,
+                        col.1 + (bcol.1 - col.1) * boom_env,
+                        col.2 + (bcol.2 - col.2) * boom_env,
+                    );
+                } else {
+                    col = (
+                        col.0 + (1.0 - col.0) * boom_env,
+                        col.1 + (1.0 - col.1) * boom_env,
+                        col.2 + (1.0 - col.2) * boom_env,
+                    );
+                }
+            }
+
+            let mut r_f = col.0 * bri;
+            let mut g_f = col.1 * bri;
+            let mut b_f = col.2 * bri;
+            if oled.oled_safe {
+                // Soft highlight roll-off caps sustained OLED peak luminance while keeping vivid colors
+                r_f = (r_f / (1.0 + r_f * 0.28)) * 0.88;
+                g_f = (g_f / (1.0 + g_f * 0.28)) * 0.88;
+                b_f = (b_f / (1.0 + b_f * 0.28)) * 0.88;
+                // Snap sub-1-LSB glow to exact true OLED #000000 black
+                if r_f.max(g_f).max(b_f) < 0.0045 {
+                    r_f = 0.0;
+                    g_f = 0.0;
+                    b_f = 0.0;
+                }
             }
 
             let idx = row_offset + x * 4;
-            buf[idx] = (col.2 * bri * 255.0).round().clamp(0.0, 255.0) as u8; // B
-            buf[idx + 1] = (col.1 * bri * 255.0).round().clamp(0.0, 255.0) as u8; // G
-            buf[idx + 2] = (col.0 * bri * 255.0).round().clamp(0.0, 255.0) as u8; // R
+            buf[idx] = (b_f * 255.0).round().clamp(0.0, 255.0) as u8; // B
+            buf[idx + 1] = (g_f * 255.0).round().clamp(0.0, 255.0) as u8; // G
+            buf[idx + 2] = (r_f * 255.0).round().clamp(0.0, 255.0) as u8; // R
             buf[idx + 3] = 255; // A
         }
     }
@@ -1345,18 +1560,20 @@ mod win32_impl {
             frame: &WallpaperFrame,
             cfg: &WallpaperConfig,
             continuous_phase: f32,
+            oled: OledMotion,
             scratch: &mut WallpaperScratch,
             pixel_buf: &mut Vec<u8>,
         ) -> bool {
             let virt_rect = (self.virt_x, self.virt_y, self.virt_w, self.virt_h);
             if let Some(ref gpu) = self.gpu {
-                return gpu.render(frame, cfg, continuous_phase, virt_rect, &self.monitors);
+                return gpu.render(frame, cfg, continuous_phase, oled, virt_rect, &self.monitors);
             }
             let (bw, bh) = compute_buffer_dims(self.virt_w, self.virt_h);
             render_wallpaper_buffer(
                 frame,
                 cfg,
                 continuous_phase,
+                oled,
                 virt_rect,
                 &self.monitors,
                 bw,
@@ -1431,6 +1648,11 @@ mod win32_impl {
             .unwrap_or_else(Instant::now);
 
         let mut is_paused_fs = false;
+        let mut is_oled_sleeping = false;
+        let mut oled_sleeping_painted = false;
+        let mut silence_secs: f32 = 0.0;
+        let mut oled_fade: f32 = 1.0;
+        let oled_start = Instant::now();
         let mut was_disabled = false;
         let mut last_rendered_frame_seq: u64 = u64::MAX;
         let mut last_rendered_cfg_seq: u64 = u64::MAX;
@@ -1453,6 +1675,10 @@ mod win32_impl {
                 }
                 was_disabled = true;
                 is_paused_fs = false;
+                is_oled_sleeping = false;
+                oled_sleeping_painted = false;
+                silence_secs = 0.0;
+                oled_fade = 1.0;
 
                 // Only query monitors on disable transition, config change, or once every 4s (no 3.3 Hz idle polling!)
                 if just_disabled
@@ -1466,6 +1692,7 @@ mod win32_impl {
                     st.enabled = false;
                     st.active = false;
                     st.paused_fullscreen = false;
+                    st.oled_sleeping = false;
                     st.backend_mode = "Inaktiv".to_string();
                     st.monitors = monitors;
                     st.error = None;
@@ -1525,6 +1752,7 @@ mod win32_impl {
                             st.error = None;
                             active_win = Some(win);
                             last_rendered_frame_seq = u64::MAX; // force immediate first paint
+                            oled_sleeping_painted = false;
                         }
                         Err(err) => {
                             last_error_retry = Instant::now();
@@ -1555,11 +1783,20 @@ mod win32_impl {
             // If transitioning into fullscreen pause, paint one calm dark frame so secondary
             // monitors never stay frozen on a blinding mid-flash frame!
             if is_paused_fs && !prev_paused_fs {
+                oled_sleeping_painted = false;
                 if let Some(ref win) = active_win {
                     let mut dark = WallpaperFrame::default();
                     dark.blackout = true;
+                    let oled_dark = OledMotion::compute(0.0, 0.0, cfg.oled_safe);
                     let _ = unsafe {
-                        win.render_frame(&dark, &cfg, continuous_phase, &mut scratch, &mut pixel_buf)
+                        win.render_frame(
+                            &dark,
+                            &cfg,
+                            continuous_phase,
+                            oled_dark,
+                            &mut scratch,
+                            &mut pixel_buf,
+                        )
                     };
                 }
             }
@@ -1573,34 +1810,114 @@ mod win32_impl {
 
             let cur_frame_seq = frame_seq_shared.load(Ordering::Acquire);
             let repaint_requested = NEEDS_REPAINT.swap(false, Ordering::AcqRel);
-            let should_draw = !is_paused_fs
-                && (cur_frame_seq != last_rendered_frame_seq
-                    || cur_cfg_seq != last_rendered_cfg_seq
-                    || repaint_requested);
+            let cfg_changed = cur_cfg_seq != last_rendered_cfg_seq;
+            let has_new_frame = cur_frame_seq != last_rendered_frame_seq;
+            let fade_transitioning = cfg.oled_safe && oled_fade > 0.001 && oled_fade < 0.999;
+            let should_step = !is_paused_fs
+                && (has_new_frame || cfg_changed || repaint_requested || fade_transitioning);
 
             let mut gpu_lost = false;
             if let Some(ref win) = active_win {
-                if should_draw {
+                if should_step {
                     let frame = frame_shared
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .clone();
-                    // Smooth continuous phase accumulator (zero jumps when toggling Auto Mode!)
-                    let speed = 0.65 + frame.sub_level * 0.95 + frame.low_mid_level * 0.45;
-                    continuous_phase = (continuous_phase + dt * speed) % 10_000.0;
 
-                    let ok = unsafe {
-                        win.render_frame(&frame, &cfg, continuous_phase, &mut scratch, &mut pixel_buf)
-                    };
-                    if ok {
-                        last_rendered_frame_seq = cur_frame_seq;
-                        last_rendered_cfg_seq = cur_cfg_seq;
+                    // OLED silence auto-blackout: after 3.5s of silence in Auto-Mode, fade smoothly
+                    // over 2.5s to pure #000000 black and pause GPU rendering until activity returns!
+                    const OLED_SILENCE_HOLD_S: f32 = 3.5;
+                    const OLED_FADE_OUT_S: f32 = 2.5;
+                    const OLED_FADE_IN_S: f32 = 0.30;
+
+                    if cfg.oled_safe && is_frame_oled_silent(&frame) {
+                        silence_secs = (silence_secs + dt).min(60.0);
+                        if silence_secs >= OLED_SILENCE_HOLD_S {
+                            oled_fade = (oled_fade - dt / OLED_FADE_OUT_S).max(0.0);
+                        }
                     } else {
-                        gpu_lost = true;
+                        silence_secs = 0.0;
+                        if cfg.oled_safe {
+                            oled_fade = (oled_fade + dt / OLED_FADE_IN_S).min(1.0);
+                        } else {
+                            oled_fade = 1.0;
+                        }
+                    }
+
+                    let now_oled_sleeping = cfg.oled_safe && oled_fade <= 0.001 && !frame.blackout;
+                    if now_oled_sleeping != is_oled_sleeping {
+                        is_oled_sleeping = now_oled_sleeping;
+                        let mut st = status_shared.lock().unwrap_or_else(|e| e.into_inner());
+                        st.oled_sleeping = is_oled_sleeping;
+                    }
+
+                    let is_dark_sleep = frame.blackout || (cfg.oled_safe && oled_fade <= 0.001);
+                    if is_dark_sleep {
+                        if !oled_sleeping_painted || repaint_requested || cfg_changed {
+                            let mut dark = frame;
+                            dark.blackout = true;
+                            let oled_dark = OledMotion::compute(
+                                oled_start.elapsed().as_secs_f64(),
+                                0.0,
+                                cfg.oled_safe,
+                            );
+                            let ok = unsafe {
+                                win.render_frame(
+                                    &dark,
+                                    &cfg,
+                                    continuous_phase,
+                                    oled_dark,
+                                    &mut scratch,
+                                    &mut pixel_buf,
+                                )
+                            };
+                            if ok {
+                                oled_sleeping_painted = true;
+                                last_rendered_frame_seq = cur_frame_seq;
+                                last_rendered_cfg_seq = cur_cfg_seq;
+                            } else {
+                                gpu_lost = true;
+                            }
+                        } else {
+                            last_rendered_frame_seq = cur_frame_seq;
+                        }
+                    } else {
+                        oled_sleeping_painted = false;
+                        // Smooth continuous phase accumulator (zero jumps when toggling Auto Mode
+                        // or transitioning between smooth ballads and Hardstyle Overdrive!)
+                        let calm = smooth_calm_factor(frame.smoothness);
+                        let rave = frame.rave_intensity.clamp(0.0, 1.0) * (1.0 - calm);
+                        let speed = (0.65 + frame.sub_level * 0.95 + frame.low_mid_level * 0.45)
+                            * (1.0 - calm * 0.56)
+                            * (1.0 + rave * 0.45);
+                        continuous_phase = (continuous_phase + dt * speed) % 10_000.0;
+                        let oled = OledMotion::compute(
+                            oled_start.elapsed().as_secs_f64(),
+                            oled_fade,
+                            cfg.oled_safe,
+                        );
+
+                        let ok = unsafe {
+                            win.render_frame(
+                                &frame,
+                                &cfg,
+                                continuous_phase,
+                                oled,
+                                &mut scratch,
+                                &mut pixel_buf,
+                            )
+                        };
+                        if ok {
+                            last_rendered_frame_seq = cur_frame_seq;
+                            last_rendered_cfg_seq = cur_cfg_seq;
+                        } else {
+                            gpu_lost = true;
+                        }
                     }
                 }
             }
             if gpu_lost {
+                oled_sleeping_painted = false;
                 if let Some(old) = active_win.take() {
                     unsafe { old.destroy_and_restore() };
                 }
@@ -1609,6 +1926,8 @@ mod win32_impl {
             let target_fps = cfg.fps.clamp(15, 60);
             let period = if is_paused_fs {
                 Duration::from_millis(250)
+            } else if is_oled_sleeping && oled_sleeping_painted {
+                Duration::from_millis(120)
             } else {
                 Duration::from_secs_f64(1.0 / target_fps as f64)
             };
@@ -1705,10 +2024,12 @@ mod tests {
         };
         let mut buf = Vec::new();
         let mut scratch = WallpaperScratch::default();
+        let oled = OledMotion::compute(0.0, 1.0, true);
         render_wallpaper_buffer(
             &frame,
             &cfg,
             1.0,
+            oled,
             (0, 0, 3840, 1080),
             &[],
             160,
@@ -1717,13 +2038,20 @@ mod tests {
             &mut buf,
         );
 
-        let row = 22;
-        let l_idx = (row * 160 + 20) * 4;
-        let r_idx = (row * 160 + 140) * 4;
-        let (l_b, l_r) = (buf[l_idx], buf[l_idx + 2]);
-        let (r_b, r_r) = (buf[r_idx], buf[r_idx + 2]);
-        assert!(l_r > l_b, "left monitor region should be red-dominant");
-        assert!(r_b > r_r, "right monitor region should be blue-dominant");
+        let (mut l_r, mut l_b, mut r_r, mut r_b) = (0u32, 0u32, 0u32, 0u32);
+        for row in 0..45 {
+            let l_idx = (row * 160 + 20) * 4;
+            let r_idx = (row * 160 + 140) * 4;
+            l_b += buf[l_idx] as u32;
+            l_r += buf[l_idx + 2] as u32;
+            r_b += buf[r_idx] as u32;
+            r_r += buf[r_idx + 2] as u32;
+        }
+        assert!(
+            l_r > r_r && r_b > l_b,
+            "left monitor region should carry red stage light and right monitor blue stage light (left=({},{}) right=({},{}))",
+            l_r, l_b, r_r, r_b
+        );
     }
 
     #[test]
@@ -1758,16 +2086,23 @@ mod tests {
             enabled: true,
             style: WallpaperStyle::SpectrumBeams,
             brightness: 1.0,
+            oled_safe: true,
             ..Default::default()
         };
         let mut buf = Vec::new();
         let mut scratch = WallpaperScratch::default();
+        let oled = OledMotion::compute(0.0, 1.0, true);
         // Bottom row of the 1080p monitor is at y = 50% of 2160px -> row 49 of 100
-        render_wallpaper_buffer(&frame, &cfg, 0.5, virt, &mons, 180, 100, &mut scratch, &mut buf);
-        let px_idx = (48 * 180 + 150) * 4;
+        render_wallpaper_buffer(&frame, &cfg, 0.5, oled, virt, &mons, 180, 100, &mut scratch, &mut buf);
+        // Check across several columns on the 1080p monitor's bottom row (accounting for gliding bar gaps)
+        let max_blue = (145..160)
+            .map(|x| buf[(48 * 180 + x) * 4])
+            .max()
+            .unwrap_or(0);
         assert!(
-            buf[px_idx] > 80,
-            "1080p monitor bottom edge must render spectrum bars instead of being clipped off"
+            max_blue > 80,
+            "1080p monitor bottom edge must render spectrum bars instead of being clipped off (max_blue={})",
+            max_blue
         );
     }
 
@@ -1779,6 +2114,7 @@ mod tests {
             enabled: true,
             brightness: 1.0,
             react_to_boom: true,
+            oled_safe: false,
             ..Default::default()
         };
         let mut buf = Vec::new();
@@ -1787,6 +2123,7 @@ mod tests {
             &frame,
             &cfg,
             0.0,
+            OledMotion::compute(0.0, 1.0, false),
             (0, 0, 1920, 1080),
             &[],
             80,
@@ -1801,6 +2138,7 @@ mod tests {
             &frame,
             &cfg,
             0.0,
+            OledMotion::compute(0.0, 1.0, false),
             (0, 0, 1920, 1080),
             &[],
             80,
@@ -1811,5 +2149,123 @@ mod tests {
         for px in buf.chunks_exact(4) {
             assert_eq!(px, &[0, 0, 0, 255]);
         }
+    }
+
+    #[test]
+    fn oled_safe_mode_uses_true_black_caps_boom_and_drifts_over_time() {
+        // 1. Default config enables oled_safe
+        let default_cfg = WallpaperConfig::default();
+        assert!(default_cfg.oled_safe, "OLED-safe mode must be enabled by default");
+        assert!(default_cfg.brightness <= 0.65, "default brightness should be OLED-friendly");
+
+        // 2. Silence detection works and wakes up on any signal
+        let mut silent = WallpaperFrame::default();
+        assert!(is_frame_oled_silent(&silent));
+        silent.sub_level = 0.1;
+        assert!(!is_frame_oled_silent(&silent));
+
+        // 3. True OLED #000000 black background on all 4 styles when stage is dark / top sky
+        let mut frame = WallpaperFrame::default();
+        frame.phase = MusicalPhase::Groove;
+        let mut buf = Vec::new();
+        let mut scratch = WallpaperScratch::default();
+        for style in [
+            WallpaperStyle::ConcertStage,
+            WallpaperStyle::NeonHorizon,
+            WallpaperStyle::AuroraRibbon,
+            WallpaperStyle::SpectrumBeams,
+        ] {
+            let cfg = WallpaperConfig {
+                enabled: true,
+                style,
+                brightness: 1.0,
+                oled_safe: true,
+                ..Default::default()
+            };
+            let oled = OledMotion::compute(12.5, 1.0, true);
+            render_wallpaper_buffer(
+                &frame,
+                &cfg,
+                0.5,
+                oled,
+                (0, 0, 1920, 1080),
+                &[],
+                80,
+                40,
+                &mut scratch,
+                &mut buf,
+            );
+            // Top-left corner (0,0) has zero ambient blue glow in OLED-safe mode -> pure #000000
+            assert_eq!(
+                &buf[0..4],
+                &[0, 0, 0, 255],
+                "style {:?} must output exact #000000 true black in unlit OLED background",
+                style
+            );
+
+            // When OLED silence fade reaches 0.0, EVERY pixel is exact #000000
+            let oled_sleep = OledMotion::compute(12.5, 0.0, true);
+            render_wallpaper_buffer(
+                &frame,
+                &cfg,
+                0.5,
+                oled_sleep,
+                (0, 0, 1920, 1080),
+                &[],
+                80,
+                40,
+                &mut scratch,
+                &mut buf,
+            );
+            assert!(
+                buf.chunks_exact(4).all(|px| px == [0, 0, 0, 255]),
+                "style {:?} must output 100% pure #000000 during OLED sleep",
+                style
+            );
+        }
+
+        // 4. OLED boom flash is ABL-capped below full 255 white
+        let mut boom_frame = WallpaperFrame::default();
+        boom_frame.phase = MusicalPhase::Drop;
+        boom_frame.boom_age_s = Some(0.02);
+        let oled_cfg = WallpaperConfig {
+            enabled: true,
+            brightness: 1.0,
+            react_to_boom: true,
+            oled_safe: true,
+            ..Default::default()
+        };
+        render_wallpaper_buffer(
+            &boom_frame,
+            &oled_cfg,
+            0.0,
+            OledMotion::compute(5.0, 1.0, true),
+            (0, 0, 1920, 1080),
+            &[],
+            40,
+            20,
+            &mut scratch,
+            &mut buf,
+        );
+        let max_rgb = buf
+            .chunks_exact(4)
+            .flat_map(|px| [px[0], px[1], px[2]])
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_rgb > 60 && max_rgb < 200,
+            "OLED boom flash should stay visible yet ABL-capped below 200/255 (got {})",
+            max_rgb
+        );
+
+        // 5. Drift moves continuously over time across all axes
+        let m0 = OledMotion::compute(0.0, 1.0, true);
+        let m1 = OledMotion::compute(25.0, 1.0, true);
+        assert!((m0.drift_x - m1.drift_x).abs() > 1e-3);
+        assert!((m0.drift_y - m1.drift_y).abs() > 1e-3);
+        assert!((m0.sun_dx - m1.sun_dx).abs() > 1e-2);
+        assert!((m0.grid_x_shift - m1.grid_x_shift).abs() > 0.2);
+        assert!((m0.col_shift - m1.col_shift).abs() > 0.2);
+        assert!((m0.seg_shift - m1.seg_shift).abs() > 0.2);
     }
 }

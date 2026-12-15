@@ -1,5 +1,7 @@
 use crate::audio::AudioClock;
-use crate::auto_mode::{AutoAnalysisState, MusicalPhase};
+use crate::auto_mode::{
+    effective_rave_drive, smooth_calm_factor, AutoAnalysisState, AutoStyle, MusicalPhase,
+};
 use crate::devices::{downsample_preview, DeviceTelemetry, StageDevice};
 use crate::engine::{render_device_zones, render_zones};
 use crate::gsmtc::{GsmtcClock, MediaPlaybackStatus};
@@ -271,6 +273,8 @@ fn render_and_send_loop<F, S>(
         .unwrap_or_else(Instant::now);
     let mut last_seen_revision: u64 = u64::MAX;
     let mut last_seen_drop_at: Option<Instant> = None;
+    let mut last_palette_shift_at: Option<Instant> = None;
+    let mut last_rave_phrase_shift_kick: u64 = 0;
 
     // Reusable 64-zone virtual full-stage fixture used to drive the multi-monitor desktop wallpaper
     let mut wp_stage_dev = StageDevice::primary_default();
@@ -457,9 +461,34 @@ fn render_and_send_loop<F, S>(
                 if auto_snap_decayed.last_drop_at != last_seen_drop_at {
                     let is_new_drop = auto_snap_decayed.last_drop_at.is_some();
                     last_seen_drop_at = auto_snap_decayed.last_drop_at;
-                    if is_new_drop && guard.auto_config.auto_color_shift {
+                    let calm = if guard.auto_config.style == AutoStyle::Ambient {
+                        1.0
+                    } else if guard.auto_config.adaptive_smooth {
+                        smooth_calm_factor(auto_snap_decayed.smoothness)
+                    } else {
+                        0.0
+                    };
+                    let smooth_cooldown_ok = calm < 0.55
+                        || last_palette_shift_at
+                            .map(|t| now.duration_since(t) >= Duration::from_secs(20))
+                            .unwrap_or(true);
+                    if is_new_drop && guard.auto_config.auto_color_shift && smooth_cooldown_ok {
                         guard.palette_index = (guard.palette_index + 1) % PALETTES.len();
+                        last_palette_shift_at = Some(now);
+                        last_rave_phrase_shift_kick = auto_snap_decayed.kick_count;
                     }
+                }
+
+                // During sustained Hardstyle Overdrive Drops, whip to a fresh arena palette
+                // every 32 kicks (~12-13s at 150 BPM) so long climaxes keep evolving!
+                if guard.auto_config.auto_color_shift
+                    && auto_snap_decayed.phase == MusicalPhase::Drop
+                    && effective_rave_drive(&auto_snap_decayed, &guard.auto_config) >= 0.65
+                    && auto_snap_decayed.kick_count >= last_rave_phrase_shift_kick.saturating_add(32)
+                {
+                    guard.palette_index = (guard.palette_index + 1) % PALETTES.len();
+                    last_palette_shift_at = Some(now);
+                    last_rave_phrase_shift_kick = auto_snap_decayed.kick_count;
                 }
             } else if guard.playback_source == PlaybackSource::AutoAudio {
                 guard.playback_source = PlaybackSource::Live;
@@ -676,6 +705,26 @@ fn render_and_send_loop<F, S>(
                 // Scene Off, and Master Dimmer == 0 all in one clean check!
                 let effective_blackout = wp_out.zones.iter().all(|&c| c == Rgb::BLACK);
 
+                let wp_smoothness = match auto_opt {
+                    Some(_) if guard.auto_config.style == AutoStyle::Ambient => 1.0,
+                    Some(a) if guard.auto_config.adaptive_smooth => a.smoothness.clamp(0.0, 1.0),
+                    _ => 0.0,
+                };
+                let wp_rave = auto_opt
+                    .map(|a| effective_rave_drive(a, &guard.auto_config))
+                    .unwrap_or(0.0);
+                let wp_kick_roll = auto_opt
+                    .map(|a| {
+                        if wp_rave > 0.1 {
+                            a.kick_roll_env.clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        }
+                    })
+                    .unwrap_or(0.0);
+                let manual_drop_active = manual_drop_age.is_some();
+                let manual_boom_active = manual_boom_age.is_some();
+
                 Some(WallpaperFrame {
                     stage_zones,
                     palette: pal,
@@ -698,6 +747,11 @@ fn render_and_send_loop<F, S>(
                     phase: auto_opt.map(|a| a.phase).unwrap_or(MusicalPhase::Groove),
                     kick_count: auto_opt.map(|a| a.kick_count).unwrap_or(0),
                     snare_count: auto_opt.map(|a| a.snare_count).unwrap_or(0),
+                    smoothness: wp_smoothness,
+                    rave_intensity: wp_rave,
+                    kick_roll_env: wp_kick_roll,
+                    manual_drop: manual_drop_active,
+                    manual_boom: manual_boom_active,
                 })
             } else {
                 None

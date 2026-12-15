@@ -4,9 +4,9 @@
 
 #[cfg(windows)]
 mod d3d11_impl {
-    use crate::auto_mode::MusicalPhase;
+    use crate::auto_mode::{smooth_calm_factor, MusicalPhase};
     use crate::state::Rgb;
-    use crate::wallpaper::{MonitorInfo, WallpaperConfig, WallpaperFrame, WallpaperStyle};
+    use crate::wallpaper::{MonitorInfo, OledMotion, WallpaperConfig, WallpaperFrame, WallpaperStyle};
     use std::ffi::c_void;
     use windows::core::{s, Interface};
     use windows::Win32::Foundation::HWND;
@@ -44,10 +44,14 @@ mod d3d11_impl {
         envs: [f32; 4],         // kick_env, snare_env, hat_env, flash_env
         timing: [f32; 4],       // continuous_phase, drop_rad, drop_env, boom_env
         params: [f32; 4],       // brightness, tension, laser_intensity, aspect
-        beam_origins: [f32; 4], // 4 primary laser beam origins
+        beam_origins: [f32; 4], // 4 primary laser beam origins (gliding in OLED-safe mode)
         beam_slopes: [f32; 4],  // 4 primary laser beam slopes
         resolution: [f32; 4],   // virt_w, virt_h, 1/virt_w, 1/virt_h
-        flags: [u32; 4],        // style_id, blackout, monitor_count, snare_parity
+        oled_drift: [f32; 4],   // drift_x, drift_y, sun_dx, grid_x_shift
+        oled_grid: [f32; 4],    // col_shift, seg_shift, star_shift_x, star_shift_y
+        oled_hi: [f32; 4],      // hi_beam_origin_1, hi_beam_origin_2, oled_fade, 0.0
+        rave_params: [f32; 4],  // rave_intensity, kick_roll_env, kick_beat (0..3), 0.0
+        flags: [u32; 4],        // style_id, blackout, monitor_count, (snare_parity & 1) | ((oled_safe) << 1)
     }
 
     const HLSL_SHADER: &str = r#"
@@ -64,7 +68,11 @@ cbuffer Params : register(b0) {
     float4 beam_origins; // 4 laser X origins
     float4 beam_slopes;  // 4 laser slopes
     float4 resolution;   // x=w, y=h, z=1/w, w=1/h
-    uint4  flags;        // x=style, y=blackout, z=mon_count, w=snare_parity
+    float4 oled_drift;   // x=drift_x, y=drift_y, z=sun_dx, w=grid_x_shift
+    float4 oled_grid;    // x=col_shift, y=seg_shift, z=star_shift_x, w=star_shift_y
+    float4 oled_hi;      // x=hi_origin_1, y=hi_origin_2, z=oled_fade, w=unused
+    float4 rave_params;  // x=rave_intensity, y=kick_roll_env, z=kick_beat (0..3), w=unused
+    uint4  flags;        // x=style, y=blackout, z=mon_count, w=(snare_parity & 1) | ((oled_safe) << 1)
 };
 
 struct VSOut {
@@ -91,26 +99,37 @@ float3 sample_stage(float u) {
     return lerp(stage_zones[i0].rgb, stage_zones[i1].rgb, f);
 }
 
-// Crisp anti-aliased laser beam with razor-sharp white-hot optical core + volumetric bloom
-float3 eval_laser_beam(float u, float v, float origin_x, float slope, float aspect, float intensity, float3 col) {
+float sq(float x) {
+    return x * x;
+}
+
+// Crisp anti-aliased laser beam with volumetric bloom.
+// In OLED-safe mode, the pinhole pivot sits off-screen above the bezel (v_beam = v + 0.14)
+// and edges fade smoothly to true #000000 black so zero bright hotspots ever pin to the top edge!
+float3 eval_laser_beam(float u, float v, float origin_x, float slope, float aspect, float intensity, float3 col, uint oled_safe) {
+    float v_beam = (oled_safe != 0u) ? (v + 0.14) : v;
     // True perpendicular distance in aspect-corrected screen space so beams stay sharp at any angle!
-    float dx = (u - (origin_x + slope * v)) * aspect;
+    float dx = (u - (origin_x + slope * v_beam)) * aspect;
     float perp = abs(dx) / sqrt(1.0 + (slope * aspect) * (slope * aspect));
 
-    // Pixel-sharp white-hot core + tighter upper origin / gentle volumetric widening downward
-    float core_w = 0.0022 + v * 0.0045;
-    float bloom_w = 0.016 + v * 0.048;
+    // Pixel-sharp optical core + gentle volumetric widening downward
+    float core_w = 0.0022 + v_beam * 0.0045;
+    float bloom_w = 0.016 + v_beam * 0.048;
 
-    float core = exp(-pow(perp / core_w, 2.0));
+    float core = exp(-sq(perp / core_w));
     float inner = exp(-pow(perp / (core_w * 3.8), 1.65));
     float bloom = exp(-pow(perp / bloom_w, 1.35));
 
     float top_fade = saturate(1.12 - v * 0.42);
+    float edge_fade = (oled_safe != 0u)
+        ? (smoothstep(0.0, 0.08, v) * smoothstep(0.0, 0.05, 1.0 - v))
+        : 1.0;
     // Subtle volumetric air haze ripple along the beam
     float air = 0.88 + 0.12 * sin(v * 18.0 - timing.x * 3.0 + origin_x * 20.0);
 
-    float3 beam_rgb = col * (bloom * 0.34 + inner * 0.78) + float3(1.0, 1.0, 1.0) * (core * 0.92);
-    return beam_rgb * top_fade * air * intensity;
+    float core_gain = (oled_safe != 0u) ? 0.62 : 0.92;
+    float3 beam_rgb = col * (bloom * 0.34 + inner * 0.78) + float3(1.0, 1.0, 1.0) * (core * core_gain);
+    return beam_rgb * top_fade * edge_fade * air * intensity;
 }
 
 float hash21(float2 p) {
@@ -120,7 +139,11 @@ float hash21(float2 p) {
 }
 
 float4 ps_main(VSOut inp) : SV_TARGET {
-    if (flags.y != 0) {
+    uint parity = flags.w & 1u;
+    uint oled_safe = (flags.w >> 1u) & 1u;
+    float oled_fade = (oled_safe != 0u) ? saturate(oled_hi.z) : 1.0;
+
+    if (flags.y != 0u || (oled_safe != 0u && oled_fade <= 0.001)) {
         return float4(0.0, 0.0, 0.0, 1.0);
     }
 
@@ -165,25 +188,43 @@ float4 ps_main(VSOut inp) : SV_TARGET {
     float drop_env = timing.z;
     float boom_env = timing.w;
 
-    float bri = params.x;
+    float bri = params.x * oled_fade;
     float tension = params.y;
     float laser_int = params.z;
     float aspect = params.w;
 
+    float drift_x = oled_drift.x;
+    float drift_y = oled_drift.y;
+    float sun_dx = oled_drift.z;
+    float grid_x_shift = oled_drift.w;
+    float col_shift = oled_grid.x;
+    float seg_shift = oled_grid.y;
+    float star_shift_x = oled_grid.z;
+    float star_shift_y = oled_grid.w;
+    float rave = saturate(rave_params.x);
+    float kick_roll = saturate(rave_params.y);
+    uint kick_beat = (uint)round(rave_params.z);
+
     float3 c = float3(0.0, 0.0, 0.0);
     uint style = flags.x;
-    uint parity = flags.w;
 
-    if (style == 0) {
+    if (style == 0u) {
         // === CONCERT STAGE (Arena Stadium Lasers + Volumetric Haze + Shockwaves) ===
-        float haze_v = 0.14 + 0.48 * v * v;
-        c = float3(0.008, 0.011, 0.022) + st * haze_v * 0.58;
-
-        // Deep bass stage floor glow + crisp horizon accent line
-        float floor_glow = pow(v, 3.2) * (0.28 + sub * 0.60 + kick_e * 0.45);
-        c += st * floor_glow;
-        float floor_line = exp(-pow((1.0 - v) * 42.0, 2.0)) * (0.22 + kick_e * 0.55);
-        c += lerp(st, acc, 0.45) * floor_line;
+        if (oled_safe != 0u) {
+            // Pure OLED #000000 sky + softly undulating, drifting stage floor wave (no fixed bottom line!)
+            float floor_y = 0.87 + 0.045 * sin(u * 6.28318 * 1.3 - t * 0.45) + drift_y * 1.6;
+            float floor_dist = abs(v - floor_y);
+            float floor_glow = exp(-pow(floor_dist * 6.5, 1.8)) * (0.18 + sub * 0.52 + kick_e * 0.40);
+            float edge_fade = smoothstep(0.0, 0.06, 1.0 - v);
+            c = st * floor_glow * edge_fade;
+        } else {
+            float haze_v = 0.14 + 0.48 * v * v;
+            c = float3(0.008, 0.011, 0.022) + st * haze_v * 0.58;
+            float floor_glow = pow(v, 3.2) * (0.28 + sub * 0.60 + kick_e * 0.45);
+            c += st * floor_glow;
+            float floor_line = exp(-sq((1.0 - v) * 42.0)) * (0.22 + kick_e * 0.55);
+            c += lerp(st, acc, 0.45) * floor_line;
+        }
 
         // 4 primary crossing arena lasers spanning continuously across all monitors
         float origins[4] = { beam_origins.x, beam_origins.y, beam_origins.z, beam_origins.w };
@@ -191,43 +232,95 @@ float4 ps_main(VSOut inp) : SV_TARGET {
         [unroll]
         for (int b = 0; b < 4; ++b) {
             float3 bcol = (((uint)b + parity) % 2 == 0) ? sec : acc;
-            c += eval_laser_beam(u, v, origins[b], slopes[b], aspect, laser_int * 0.85, bcol);
+            c += eval_laser_beam(u, v, origins[b], slopes[b], aspect, laser_int * 0.85, bcol, oled_safe);
         }
 
-        // 2 extra sharp high-frequency cross-lasers driven by snare / hi-hat energy
+        // 2 extra sharp high-frequency cross-lasers driven by snare / hi-hat energy (gliding origins!)
         float hi_int = (0.18 + snare_e * 0.85 + hat_e * 0.55) * laser_int;
         float s1 = sin(t * 1.75 + 0.7) * 0.52;
         float s2 = sin(t * -1.65 + 2.5) * 0.52;
-        c += eval_laser_beam(u, v, 0.27, s1, aspect, hi_int * 0.65, acc);
-        c += eval_laser_beam(u, v, 0.73, s2, aspect, hi_int * 0.65, pri);
+        c += eval_laser_beam(u, v, oled_hi.x, s1, aspect, hi_int * 0.65, acc, oled_safe);
+        c += eval_laser_beam(u, v, oled_hi.y, s2, aspect, hi_int * 0.65, pri, oled_safe);
 
         // Build-up tension energy curtains pulling inward from outer monitors
         if (tension > 0.06) {
             float dc = abs(u - 0.5) * 2.0;
             float target = 1.0 - tension * 0.85;
-            float pull = exp(-pow((dc - target) * 7.5, 2.0));
-            c += lerp(acc, float3(1.0, 1.0, 1.0), 0.35) * pull * tension * 0.72;
+            float pull = exp(-sq((dc - target) * 7.5));
+            c += lerp(acc, float3(1.0, 1.0, 1.0), (oled_safe != 0u) ? 0.18 : 0.35) * pull * tension * 0.72;
         }
 
         // Aspect-corrected crisp shockwave ring on Drop across all monitors
         if (drop_env > 0.01) {
-            float2 d = float2((u - 0.5) * aspect * 0.42, v - 0.52);
+            float2 d = float2((u - (0.5 + drift_x)) * aspect * 0.42, v - (0.52 + drift_y));
             float r = length(d);
-            float ring_core = exp(-pow((r - drop_rad) * 34.0, 2.0));
-            float ring_glow = exp(-pow((r - drop_rad) * 9.0, 2.0));
-            c += float3(1.0, 1.0, 1.0) * (ring_core * 0.95) * drop_env;
+            float ring_core = exp(-sq((r - drop_rad) * 34.0));
+            float ring_glow = exp(-sq((r - drop_rad) * 9.0));
+            c += float3(1.0, 1.0, 1.0) * (ring_core * ((oled_safe != 0u) ? 0.68 : 0.95)) * drop_env;
             c += acc * (ring_glow * 0.55) * drop_env;
         }
-    } else if (style == 1) {
-        // === NEON HORIZON (Razor-Sharp Synthwave Grid + Beat Sun + Starfield) ===
-        float horizon_y = 0.54;
+
+        // === HARDSTYLE / DEFQON.1 OVERDRIVE LAYER (100% OLED-safe over pure black!) ===
+        if (rave > 0.15) {
+            float r_gain = (rave - 0.15) / 0.85;
+            // 4 extra wide-angle festival fan lasers slicing across all monitors!
+            float fan_int = (0.28 + kick_e * 0.72 + kick_roll * 0.75) * laser_int * r_gain * 0.68;
+            float f_s0 = sin(t * 2.15 + 0.4) * 0.72;
+            float f_s1 = sin(t * -2.35 + 1.9) * 0.72;
+            float f_s2 = sin(t * 2.55 + 3.1) * 0.65;
+            float f_s3 = sin(t * -2.05 + 4.7) * 0.65;
+            float3 fc_a = (kick_beat % 2 == 0) ? acc : sec;
+            float3 fc_b = (kick_beat % 2 == 0) ? pri : acc;
+            c += eval_laser_beam(u, v, saturate(0.09 + drift_x * 1.8), f_s0, aspect, fan_int, fc_a, oled_safe);
+            c += eval_laser_beam(u, v, saturate(0.50 + sun_dx * 0.55), f_s1, aspect, fan_int, fc_b, oled_safe);
+            c += eval_laser_beam(u, v, saturate(0.50 - sun_dx * 0.55), f_s2, aspect, fan_int, fc_a, oled_safe);
+            c += eval_laser_beam(u, v, saturate(0.91 - drift_x * 1.8), f_s3, aspect, fan_int, fc_b, oled_safe);
+
+            // Bar-downbeat (Beat 0) kick-synced shockwave ring racing across all displays!
+            if (kick_beat == 0 && kick_e > 0.05) {
+                float k_rad = (1.0 - kick_e) * 1.10;
+                float2 kd = float2((u - (0.5 + drift_x)) * aspect * 0.42, v - (0.52 + drift_y));
+                float kr = length(kd);
+                float k_core = exp(-sq((kr - k_rad) * 32.0));
+                float k_glow = exp(-sq((kr - k_rad) * 10.0));
+                c += lerp(acc, float3(1.0, 1.0, 1.0), (oled_safe != 0u) ? 0.45 : 0.80) * k_core * kick_e * r_gain * 0.85;
+                c += sec * k_glow * kick_e * r_gain * 0.48;
+            }
+
+            // Beat 1 & 3 alternating left/right monitor side-curtain energy slams!
+            if ((kick_beat == 1 || kick_beat == 3) && kick_e > 0.08) {
+                float edge_d = (kick_beat == 1) ? u : (1.0 - u);
+                float side_slam = exp(-sq(edge_d * 4.8)) * smoothstep(0.0, 0.05, edge_d);
+                float3 slam_col = (kick_beat == 1) ? sec : acc;
+                c += slam_col * side_slam * kick_e * r_gain * 0.65;
+            }
+
+            // Kick-roll converging strobe curtains!
+            if (kick_roll > 0.15) {
+                float dc = abs(u - 0.5) * 2.0;
+                float r_pos = 1.0 - frac(t * 2.6);
+                float blade = exp(-sq((dc - r_pos) * 16.0));
+                c += lerp(acc, float3(1.0, 1.0, 1.0), (oled_safe != 0u) ? 0.35 : 0.70) * blade * kick_roll * r_gain * 0.78;
+            }
+        }
+    } else if (style == 1u) {
+        // === NEON HORIZON (OLED-Safe Drifting Synthwave Grid + Orbiting Sun + Drifting Starfield) ===
+        float horizon_y = (oled_safe != 0u)
+            ? clamp(0.52 + drift_y * 2.2 + sin(u * 4.2 + t * 0.18) * 0.015, 0.36, 0.66)
+            : 0.54;
+        float sun_cx = 0.5 + sun_dx;
         if (v <= horizon_y) {
             float sky_t = v / horizon_y;
-            float near_h = pow(sky_t, 2.8);
-            c = float3(0.007, 0.009, 0.022) + pri * 0.11 + st * near_h * 0.62;
+            float near_h = pow(sky_t, 3.2);
+            if (oled_safe != 0u) {
+                // Pure OLED #000000 upper night sky; localized glow only near moving horizon
+                c = st * near_h * 0.34;
+            } else {
+                c = float3(0.007, 0.009, 0.022) + pri * 0.11 + st * pow(sky_t, 2.8) * 0.62;
+            }
 
-            // Crisp twinkling starfield in upper sky
-            float2 star_uv = float2(u * aspect * 42.0, v * 42.0);
+            // Crisp twinkling starfield slowly drifting across sky (zero static star pixels!)
+            float2 star_uv = float2(u * aspect * 42.0 + star_shift_x, v * 42.0 + star_shift_y);
             float2 cell = floor(star_uv);
             float2 f = frac(star_uv) - 0.5;
             float rnd = hash21(cell);
@@ -235,41 +328,62 @@ float4 ps_main(VSOut inp) : SV_TARGET {
                 float dist = length(f);
                 float twinkle = 0.45 + 0.55 * sin(t * (2.0 + rnd * 4.0) + rnd * 50.0);
                 float star = smoothstep(0.14, 0.02, dist) * (1.0 - sky_t * 0.85) * twinkle;
-                c += float3(0.88, 0.94, 1.0) * star * (0.55 + hat_e * 0.45);
+                c += float3(0.88, 0.94, 1.0) * star * (0.48 + hat_e * 0.42);
             }
 
-            // Crisp retro-wave beat sun centered on the middle monitor
-            float2 sun_p = float2((u - 0.5) * aspect, v - (horizon_y - 0.06));
-            float sun_r = 0.24 + kick_e * 0.018 + sub * 0.012;
+            // Orbiting retro-wave beat sun with full-height animated scanlines (zero static pixels!)
+            float sun_cy = horizon_y - 0.065 + drift_x * 0.85;
+            float2 sun_p = float2((u - sun_cx) * aspect, v - sun_cy);
+            float sun_r = 0.23 + kick_e * 0.018 + sub * 0.012;
             float sun_d = length(sun_p);
             float sun_edge = smoothstep(sun_r + 0.004, sun_r - 0.004, sun_d);
             if (sun_edge > 0.0) {
                 float grad = saturate((sun_p.y + sun_r) / (2.0 * sun_r));
-                // Clean synthwave horizontal cutout stripes near bottom half of sun
                 float stripe = 1.0;
-                if (grad > 0.42) {
+                if (oled_safe != 0u) {
+                    // Subtle moving scanline shimmer across upper half + deep cutouts in lower half
+                    float top_pos = frac(grad * 9.0 - t * 0.24);
+                    stripe = 0.68 + 0.32 * smoothstep(0.12, 0.48, top_pos) * (1.0 - smoothstep(0.62, 0.94, top_pos));
+                    if (grad > 0.36) {
+                        float s_pos = frac((grad - 0.36) * 14.0 - t * 0.35);
+                        float gap = lerp(0.08, 0.48, (grad - 0.36) / 0.64);
+                        stripe *= smoothstep(gap - 0.04, gap + 0.04, s_pos);
+                    }
+                } else if (grad > 0.42) {
                     float s_pos = frac((grad - 0.42) * 14.0 - t * 0.35);
                     float gap = lerp(0.06, 0.42, (grad - 0.42) / 0.58);
                     stripe = smoothstep(gap - 0.04, gap + 0.04, s_pos);
                 }
                 float3 sun_col = lerp(acc, lerp(sec, pri, 0.4), grad);
-                c = lerp(c, sun_col * (1.05 + kick_e * 0.25), sun_edge * stripe);
+                float sun_gain = (oled_safe != 0u) ? (0.82 + kick_e * 0.22) : (1.05 + kick_e * 0.25);
+                c = lerp(c, sun_col * sun_gain, sun_edge * stripe);
             }
             // Soft solar halo
-            c += lerp(acc, sec, 0.5) * exp(-max(sun_d - sun_r, 0.0) * 7.5) * (0.38 + sub * 0.35);
+            float halo_gain = (oled_safe != 0u) ? (0.28 + sub * 0.28) : (0.38 + sub * 0.35);
+            c += lerp(acc, sec, 0.5) * exp(-max(sun_d - sun_r, 0.0) * 7.5) * halo_gain;
 
-            // Crisp horizon glow line
-            float h_line = exp(-pow((horizon_y - v) * 95.0, 2.0));
-            c += lerp(acc, float3(1.0, 1.0, 1.0), 0.55) * h_line * (0.75 + kick_e * 0.45);
+            // Drifting horizon glow line (softer neon tint in OLED-safe mode)
+            float h_line = exp(-sq((horizon_y - v) * ((oled_safe != 0u) ? 65.0 : 95.0)));
+            if (oled_safe != 0u) {
+                c += lerp(acc, float3(1.0, 1.0, 1.0), 0.22) * h_line * (0.42 + kick_e * 0.34);
+            } else {
+                c += lerp(acc, float3(1.0, 1.0, 1.0), 0.55) * h_line * (0.75 + kick_e * 0.45);
+            }
 
-            // Subtle sky beams fanning above horizon
-            c += eval_laser_beam(u, 1.0 - sky_t, 0.5, beam_slopes.x * 1.15, aspect, laser_int * 0.45, sec);
-            c += eval_laser_beam(u, 1.0 - sky_t, 0.5, beam_slopes.y * 1.15, aspect, laser_int * 0.45, acc);
+            // Subtle sky beams fanning above horizon from orbiting sun_cx
+            c += eval_laser_beam(u, 1.0 - sky_t, sun_cx, beam_slopes.x * 1.15, aspect, laser_int * 0.42, sec, oled_safe);
+            c += eval_laser_beam(u, 1.0 - sky_t, sun_cx, beam_slopes.y * 1.15, aspect, laser_int * 0.42, acc, oled_safe);
+            if (rave > 0.20) {
+                float r_gain = (rave - 0.20) / 0.80;
+                float wing_int = (0.35 + kick_e * 0.75 + kick_roll * 0.70) * laser_int * r_gain * 0.52;
+                c += eval_laser_beam(u, 1.0 - sky_t, sun_cx, beam_slopes.z * 1.65, aspect, wing_int, acc, oled_safe);
+                c += eval_laser_beam(u, 1.0 - sky_t, sun_cx, beam_slopes.w * 1.65, aspect, wing_int, pri, oled_safe);
+            }
         } else {
-            // Analytic fwidth anti-aliased perspective grid (zero moire, razor-sharp 1.5px lines!)
+            // Analytic fwidth anti-aliased perspective grid moving in BOTH X and Z!
             float depth = max((v - horizon_y) / (1.0 - horizon_y), 0.004);
             float inv_z = 1.0 / depth;
-            float gx = (u - 0.5) * aspect * inv_z * 1.35;
+            float gx = (u - 0.5) * aspect * inv_z * 1.35 + grid_x_shift;
             float gz = inv_z * 1.45 - t * 2.15;
 
             float2 grid_coord = float2(gx, gz);
@@ -285,74 +399,102 @@ float4 ps_main(VSOut inp) : SV_TARGET {
 
             float fade_far = smoothstep(0.0, 0.09, depth);
             float h_glow = exp(-depth * 7.5);
-            float h_line = exp(-pow(depth * 55.0, 2.0));
+            float h_line = exp(-sq(depth * ((oled_safe != 0u) ? 40.0 : 55.0)));
 
-            c = float3(0.008, 0.009, 0.020) + st * (0.10 + h_glow * 0.52);
-            c += lerp(st, acc, 0.35) * grid_glow * fade_far * (0.28 + sub * 0.32);
-            c += lerp(st, float3(1.0, 1.0, 1.0), 0.45) * grid_core * fade_far * (0.78 + kick_e * 0.38);
-            c += acc * grid_core * fade_far * snare_e * 0.55;
-            c += lerp(acc, float3(1.0, 1.0, 1.0), 0.5) * h_line * (0.72 + kick_e * 0.45);
+            if (oled_safe != 0u) {
+                // Pure OLED #000000 ground void between glowing grid lines
+                c = st * (h_glow * 0.30);
+                c += lerp(st, acc, 0.35) * grid_glow * fade_far * (0.24 + sub * 0.28);
+                c += lerp(st, float3(1.0, 1.0, 1.0), 0.22) * grid_core * fade_far * (0.62 + kick_e * 0.32);
+                c += acc * grid_core * fade_far * snare_e * 0.45;
+                c += lerp(acc, float3(1.0, 1.0, 1.0), 0.22) * h_line * (0.40 + kick_e * 0.32);
+            } else {
+                c = float3(0.008, 0.009, 0.020) + st * (0.10 + h_glow * 0.52);
+                c += lerp(st, acc, 0.35) * grid_glow * fade_far * (0.28 + sub * 0.32);
+                c += lerp(st, float3(1.0, 1.0, 1.0), 0.45) * grid_core * fade_far * (0.78 + kick_e * 0.38);
+                c += acc * grid_core * fade_far * snare_e * 0.55;
+                c += lerp(acc, float3(1.0, 1.0, 1.0), 0.5) * h_line * (0.72 + kick_e * 0.45);
+            }
+            // Hardstyle hyper-drive kick pulse wave racing down the 3D grid toward the viewer!
+            if (rave > 0.20 && kick_e > 0.05) {
+                float r_gain = (rave - 0.20) / 0.80;
+                float pulse_d = 1.0 - kick_e * 0.92;
+                float wave_band = exp(-sq((depth - pulse_d) * 14.0));
+                c += lerp(acc, float3(1.0, 1.0, 1.0), (oled_safe != 0u) ? 0.35 : 0.70) * wave_band * grid_core * kick_e * r_gain * 0.95;
+            }
         }
-    } else if (style == 2) {
-        // === AURORA RIBBON (Crisp Silk Filaments + Luminous Plasma Curtains) ===
-        float w1 = 0.42 + sin(u * 6.28318 * 1.15 - t * 0.55) * (0.14 + sub * 0.07)
-                        + sin(u * 6.28318 * 2.30 + t * 0.35) * 0.03;
-        float w2 = 0.58 + cos(u * 6.28318 * 1.65 + t * 0.42) * (0.12 + low_mid * 0.07)
-                        + cos(u * 6.28318 * 3.10 - t * 0.48) * 0.025;
-        float w3 = 0.50 + sin(u * 6.28318 * 2.45 - t * 0.85) * (0.09 + snare * 0.06);
+    } else if (style == 2u) {
+        // === AURORA RIBBON (Crisp Silk Filaments + Full-Height Drift over Pure OLED Black) ===
+        float cy1 = 0.42 + drift_y * 3.0;
+        float cy2 = 0.58 - drift_y * 2.6;
+        float cy3 = 0.50 + drift_x * 3.2;
+        float w1 = cy1 + sin(u * 6.28318 * 1.15 - t * 0.55) * (0.14 + sub * 0.07)
+                       + sin(u * 6.28318 * 2.30 + t * 0.35) * 0.03;
+        float w2 = cy2 + cos(u * 6.28318 * 1.65 + t * 0.42) * (0.12 + low_mid * 0.07)
+                       + cos(u * 6.28318 * 3.10 - t * 0.48) * 0.025;
+        float w3 = cy3 + sin(u * 6.28318 * 2.45 - t * 0.85) * (0.09 + snare * 0.06);
 
         float d1 = abs(v - w1);
         float d2 = abs(v - w2);
         float d3 = abs(v - w3);
 
         // Wide luminous curtain + razor-sharp bright silk core
-        float cur1 = exp(-pow(d1 * 5.8, 1.6)) * 0.65 + exp(-pow(d1 * 52.0, 2.0)) * 0.72;
-        float cur2 = exp(-pow(d2 * 6.5, 1.6)) * 0.55 + exp(-pow(d2 * 58.0, 2.0)) * 0.68;
-        float cur3 = exp(-pow(d3 * 9.5, 1.7)) * 0.42 + exp(-pow(d3 * 72.0, 2.0)) * 0.85;
+        float cur1 = exp(-pow(d1 * 5.8, 1.6)) * 0.65 + exp(-sq(d1 * 52.0)) * 0.72;
+        float cur2 = exp(-pow(d2 * 6.5, 1.6)) * 0.55 + exp(-sq(d2 * 58.0)) * 0.68;
+        float cur3 = exp(-pow(d3 * 9.5, 1.7)) * 0.42 + exp(-sq(d3 * 72.0)) * 0.85;
 
         // Subtle vertical aurora shimmer streaks
         float shimmer = 0.82 + 0.18 * sin(u * 95.0 - t * 1.4) * cos(u * 43.0 + t * 0.9);
 
-        c = float3(0.008, 0.011, 0.024) + st * 0.14;
+        c = (oled_safe != 0u) ? float3(0.0, 0.0, 0.0) : (float3(0.008, 0.011, 0.024) + st * 0.14);
         c += st * cur1 * shimmer * (0.78 + kick_e * 0.38);
         c += sec * cur2 * shimmer * (0.64 + low_mid * 0.36);
-        c += lerp(acc, float3(1.0, 1.0, 1.0), 0.35) * cur3 * (0.42 + snare_e * 0.55 + hat_e * 0.45);
+        c += lerp(acc, float3(1.0, 1.0, 1.0), (oled_safe != 0u) ? 0.18 : 0.35) * cur3 * (0.42 + snare_e * 0.55 + hat_e * 0.45);
 
         if (drop_env > 0.01) {
-            c += lerp(acc, float3(1.0, 1.0, 1.0), 0.4) * drop_env * 0.48;
+            c += lerp(acc, float3(1.0, 1.0, 1.0), (oled_safe != 0u) ? 0.20 : 0.40) * drop_env * 0.45;
+        }
+        // Hardstyle electric plasma center-out pulse along the aurora ribbons!
+        if (rave > 0.20 && kick_e > 0.06) {
+            float r_gain = (rave - 0.20) / 0.80;
+            float dc = abs(u - 0.5) * 2.0;
+            float wave_p = exp(-sq((dc - (1.0 - kick_e)) * 9.5));
+            c += lerp(acc, float3(1.0, 1.0, 1.0), (oled_safe != 0u) ? 0.30 : 0.65) * wave_p * (cur1 + cur3) * kick_e * r_gain * 0.75;
         }
     } else {
-        // === SPECTRUM BEAMS (64-Band Crisp Studio LED EQ + Reflection) ===
+        // === SPECTRUM BEAMS (64-Band Gliding Studio LED EQ + Drifting Floor over Pure OLED Black) ===
         float num_cols = 64.0;
-        float col_pos = u * num_cols;
+        float col_pos = u * num_cols + col_shift;
         float c_idx = floor(col_pos);
         float c_frac = frac(col_pos);
-        float bar_u = (c_idx + 0.5) / num_cols;
+        float bar_u = saturate((c_idx + 0.5 - col_shift) / num_cols);
         float3 bar_col = sample_stage(bar_u);
 
-        // Crisp 1px anti-aliased horizontal gap between bars
+        // Crisp 1px anti-aliased horizontal gap between gliding bars (zero static vertical slits!)
         float fw_x = max(fwidth(col_pos), 0.002);
         float in_bar = smoothstep(0.11 - fw_x, 0.11 + fw_x, c_frac)
                      * (1.0 - smoothstep(0.89 - fw_x, 0.89 + fw_x, c_frac));
 
         float lum = max(bar_col.r, max(bar_col.g, bar_col.b));
-        float wave = (sin(c_idx * 0.34 - t * 2.2) * 0.5 + 0.5) * 0.28
-                   + (cos(c_idx * 0.71 + t * 1.5) * 0.5 + 0.5) * 0.12;
+        float wave = (sin(c_idx * 0.34 - t * 2.2) * 0.5 + 0.5) * 0.24
+                   + (cos(c_idx * 0.71 + t * 1.5) * 0.5 + 0.5) * 0.10;
         float dist_c = abs(bar_u - 0.5) * 2.0;
         float band = (dist_c < 0.34)
             ? (sub * 0.76 + kick_e * 0.36)
             : ((dist_c < 0.68) ? (low_mid * 0.62 + snare * 0.46 + snare_e * 0.26)
                                : (hat * 0.66 + hat_e * 0.46 + snare * 0.24));
-        float bar_h = clamp(0.08 + lum * 0.42 + band * 0.56 + wave * 0.32, 0.04, 0.90);
+        float min_h = (oled_safe != 0u) ? 0.02 : 0.08;
+        float wave_w = (oled_safe != 0u) ? (0.18 + band * 0.16) : 0.32;
+        float bar_h = clamp(min_h + lum * 0.42 + band * 0.56 + wave * wave_w, 0.015, 0.88);
 
-        // Floor plane at v = 0.84 with crisp mirrored reflection below
-        float floor_y = 0.84;
-        c = float3(0.007, 0.010, 0.020) + st * 0.09;
+        // Drifting floor plane with crisp mirrored reflection below (never burned into a fixed Y row!)
+        float floor_y = (oled_safe != 0u) ? clamp(0.80 + drift_y * 2.2, 0.70, 0.88) : 0.84;
+        c = (oled_safe != 0u) ? float3(0.0, 0.0, 0.0) : (float3(0.007, 0.010, 0.020) + st * 0.09);
 
         if (v <= floor_y) {
             float from_floor = (floor_y - v) / floor_y;
-            // Sharp horizontal LED brick segments (36 segments tall)
-            float seg_coord = from_floor * 36.0;
+            // Sharp horizontal LED brick segments gliding vertically (zero static horizontal slits!)
+            float seg_coord = from_floor * 36.0 + seg_shift;
             float seg_fw = max(fwidth(seg_coord), 0.01);
             float seg_f = frac(seg_coord);
             float in_seg = smoothstep(0.14 - seg_fw, 0.14 + seg_fw, seg_f)
@@ -361,46 +503,79 @@ float4 ps_main(VSOut inp) : SV_TARGET {
             float under_top = 1.0 - smoothstep(bar_h - 0.004, bar_h + 0.004, from_floor);
             float grad = 0.42 + 0.58 * saturate(from_floor / max(bar_h, 0.05));
             float3 lit_col = lerp(bar_col, acc, pow(saturate(from_floor), 2.2) * 0.55);
-            c += lit_col * (under_top * in_bar * (0.28 + 0.72 * in_seg) * grad * 0.95);
+            c += lit_col * (under_top * in_bar * (0.28 + 0.72 * in_seg) * grad * 0.92);
 
             // Razor-sharp glowing peak cap floating right at bar top
-            float cap = exp(-pow((from_floor - (bar_h + 0.012)) * 95.0, 2.0));
-            c += lerp(acc, float3(1.0, 1.0, 1.0), 0.65) * cap * in_bar * (0.78 + hat_e * 0.35 + snare_e * 0.35);
+            float cap = exp(-sq((from_floor - (bar_h + 0.012)) * 95.0));
+            c += lerp(acc, float3(1.0, 1.0, 1.0), (oled_safe != 0u) ? 0.30 : 0.65) * cap * in_bar * (0.65 + hat_e * 0.35 + snare_e * 0.35);
 
             // Soft glow halo above each bar
             if (from_floor > bar_h) {
                 float halo = exp(-(from_floor - bar_h) * 8.5);
-                c += bar_col * halo * 0.20;
+                c += bar_col * halo * 0.18;
             }
         } else {
-            // Mirror reflection on glossy dark stage floor
+            // Mirror reflection on glossy pure-black stage floor
             float refl = (v - floor_y) / (1.0 - floor_y);
             float refl_h = bar_h * 0.65;
             float under_refl = 1.0 - smoothstep(refl_h - 0.01, refl_h + 0.01, refl);
-            float fade = (1.0 - refl) * (1.0 - refl) * 0.32;
+            float fade = (1.0 - refl) * (1.0 - refl) * 0.30;
             c += bar_col * under_refl * in_bar * fade;
         }
-        // Crisp floor separator line
-        float fl = exp(-pow((v - floor_y) * 140.0, 2.0));
-        c += lerp(st, float3(1.0, 1.0, 1.0), 0.3) * fl * 0.35;
+        // Soft drifting floor separator line
+        float fl = exp(-sq((v - floor_y) * ((oled_safe != 0u) ? 90.0 : 140.0)));
+        if (oled_safe != 0u) {
+            c += st * fl * 0.22;
+        } else {
+            c += lerp(st, float3(1.0, 1.0, 1.0), 0.3) * fl * 0.35;
+        }
+        // Hardstyle beat-synced horizontal EQ shockwave shooting outward from center!
+        if (rave > 0.20 && (kick_e > 0.06 || kick_roll > 0.15)) {
+            float r_gain = (rave - 0.20) / 0.80;
+            float dc = abs(u - 0.5) * 2.0;
+            float eq_wave = exp(-sq((dc - (1.0 - kick_e)) * 10.0));
+            c += lerp(acc, float3(1.0, 1.0, 1.0), (oled_safe != 0u) ? 0.30 : 0.65) * eq_wave * fl * (kick_e + kick_roll * 0.6) * r_gain * 1.15;
+        }
     }
 
     // Live SPACE / Timeline Flash blinder surge across ALL monitors
     if (flash_e > 0.01) {
-        c = lerp(c, float3(1.0, 1.0, 1.0), flash_e * 0.88);
+        if (oled_safe != 0u) {
+            // ABL-friendly tinted burst (avoids harsh 100% full-panel white spikes on OLED)
+            float3 fcol = lerp(acc, float3(1.0, 1.0, 1.0), 0.55) * 0.62;
+            c = lerp(c, fcol, flash_e * 0.78);
+        } else {
+            c = lerp(c, float3(1.0, 1.0, 1.0), flash_e * 0.88);
+        }
     }
 
-    // 100% pure white BUUM! blast across ALL monitors
+    // Massive BUUM! blast across ALL monitors (ABL-capped in OLED-safe mode)
     if (boom_env > 0.01) {
-        c = lerp(c, float3(1.0, 1.0, 1.0), boom_env);
+        if (oled_safe != 0u) {
+            float3 bcol = lerp(acc, float3(1.0, 1.0, 1.0), 0.65) * 0.64;
+            c = lerp(c, bcol, boom_env);
+        } else {
+            c = lerp(c, float3(1.0, 1.0, 1.0), boom_env);
+        }
     }
 
-    // Apply brightness & gentle highlight roll-off (preserves vivid saturation)
-    c = saturate(c * bri);
-
-    // Subtle 1-LSB triangular dithering eliminates 8-bit gradient banding on dark monitors!
-    float dither = (hash21(inp.pos.xy + frac(t * 17.3)) - 0.5) / 255.0;
-    c = saturate(c + dither);
+    // Apply brightness & OLED-safe highlight roll-off (preserves vivid neon saturation & caps peak burn)
+    c = c * bri;
+    if (oled_safe != 0u) {
+        c = (c / (1.0 + c * 0.28)) * 0.88;
+        c = saturate(c);
+        // Preserve true OLED #000000 black: kill sub-1-LSB glow and NEVER dither pure-black pixels!
+        float max_ch = max(c.r, max(c.g, c.b));
+        if (max_ch < 0.0045) {
+            return float4(0.0, 0.0, 0.0, 1.0);
+        }
+        float dither = (hash21(inp.pos.xy + frac(t * 17.3)) - 0.5) / 255.0;
+        c = saturate(c + dither);
+    } else {
+        c = saturate(c);
+        float dither = (hash21(inp.pos.xy + frac(t * 17.3)) - 0.5) / 255.0;
+        c = saturate(c + dither);
+    }
 
     return float4(c, 1.0);
 }
@@ -575,6 +750,7 @@ float4 ps_main(VSOut inp) : SV_TARGET {
             frame: &WallpaperFrame,
             cfg: &WallpaperConfig,
             continuous_phase: f32,
+            oled: OledMotion,
             virt_rect: (i32, i32, i32, i32),
             monitors: &[MonitorInfo],
         ) -> bool {
@@ -600,44 +776,63 @@ float4 ps_main(VSOut inp) : SV_TARGET {
             }
 
             let t = continuous_phase;
+            let calm = smooth_calm_factor(frame.smoothness);
+            let rave = frame.rave_intensity.clamp(0.0, 1.0) * (1.0 - calm);
+            let kick_roll = frame.kick_roll_env.clamp(0.0, 1.0) * (1.0 - calm);
             let sub = frame.sub_level.clamp(0.0, 1.0);
             let low_mid = frame.low_mid_level.clamp(0.0, 1.0);
-            let snare = frame.snare_level.clamp(0.0, 1.0);
-            let hat = frame.hat_level.clamp(0.0, 1.0);
-            let kick_e = frame.kick_env.clamp(0.0, 1.0);
-            let snare_e = frame.snare_env.clamp(0.0, 1.0);
-            let hat_e = frame.hat_env.clamp(0.0, 1.0);
+            let snare = frame.snare_level.clamp(0.0, 1.0) * (1.0 - calm * 0.65);
+            let hat = frame.hat_level.clamp(0.0, 1.0) * (1.0 - calm * 0.65);
+            let kick_e = frame.kick_env.clamp(0.0, 1.0) * (1.0 - calm * 0.55);
+            let snare_e = frame.snare_env.clamp(0.0, 1.0) * (1.0 - calm * 0.80);
+            let hat_e = frame.hat_env.clamp(0.0, 1.0) * (1.0 - calm * 0.75);
             let flash_e = frame.flash_env.clamp(0.0, 1.0);
-            let tension = frame.buildup_tension.clamp(0.0, 1.0);
+            let tension = frame.buildup_tension.clamp(0.0, 1.0) * (1.0 - calm * 0.70);
 
-            let kick_nudge = (frame.kick_count.wrapping_mul(3) % 7) as f32 * 0.14;
-            let beam_origins = [0.16, 0.39, 0.61, 0.84];
+            let kick_nudge =
+                (frame.kick_count.wrapping_mul(3) % 7) as f32 * (0.14 + rave * 0.10) * (1.0 - calm);
+            let beam_origins = [
+                (0.16 + oled.beam_drift[0]).clamp(0.04, 0.96),
+                (0.39 + oled.beam_drift[1]).clamp(0.04, 0.96),
+                (0.61 + oled.beam_drift[2]).clamp(0.04, 0.96),
+                (0.84 + oled.beam_drift[3]).clamp(0.04, 0.96),
+            ];
+            let hi_origin_1 = (0.27 + oled.beam_drift[4]).clamp(0.05, 0.95);
+            let hi_origin_2 = (0.73 + oled.beam_drift[5]).clamp(0.05, 0.95);
             let beam_slopes = [
-                (t * 0.95 + kick_nudge).sin() * 0.36,
-                (t * -1.25 + 1.1).sin() * 0.40,
-                (t * 1.15 + 2.3).sin() * 0.40,
-                (t * -0.90 + kick_nudge + 3.4).sin() * 0.36,
+                (t * 0.95 + kick_nudge).sin() * (0.36 + rave * 0.14),
+                (t * -1.25 + 1.1).sin() * (0.40 + rave * 0.14),
+                (t * 1.15 + 2.3).sin() * (0.40 + rave * 0.14),
+                (t * -0.90 + kick_nudge + 3.4).sin() * (0.36 + rave * 0.14),
             ];
             let phase_boost = match frame.phase {
-                MusicalPhase::Drop => 1.35,
+                MusicalPhase::Drop => 1.35 + rave * 0.25,
                 MusicalPhase::Chill | MusicalPhase::Silence => 0.65,
-                _ => 1.0,
+                _ => 1.0 + rave * 0.15,
             };
             let laser_intensity =
-                ((0.34 + hat_e * 0.65 + snare_e * 0.55 + sub * 0.30) * phase_boost).clamp(0.22, 1.35);
+                (((0.34 + hat_e * 0.65 + snare_e * 0.55 + sub * 0.30 + kick_roll * 0.45)
+                    * phase_boost)
+                    * (1.0 - calm * 0.42))
+                    .clamp(0.18, 1.55);
 
+            let drop_calm = if frame.manual_drop { 0.0 } else { calm };
             let (drop_rad, drop_env) = match frame.drop_age_s {
-                Some(dt) if dt >= 0.0 && dt < 0.95 => (dt * 1.45, (-dt * 3.2).exp()),
+                Some(dt) if dt >= 0.0 && dt < 0.95 => {
+                    (dt * 1.45, (-dt * 3.2).exp() * (1.0 - drop_calm * 0.58))
+                }
                 _ => (0.0, 0.0),
             };
+            let boom_calm = if frame.manual_boom { 0.0 } else { calm };
             let boom_env = if cfg.react_to_boom {
                 match frame.boom_age_s {
                     Some(dt) if dt >= 0.0 && dt < 0.42 => {
-                        if dt < 0.085 {
+                        let raw = if dt < 0.085 {
                             1.0
                         } else {
                             (-(dt - 0.085) * 9.5).exp().clamp(0.0, 1.0)
-                        }
+                        };
+                        raw * (1.0 - boom_calm * 0.85)
                     }
                     _ => 0.0,
                 }
@@ -651,6 +846,8 @@ float4 ps_main(VSOut inp) : SV_TARGET {
                 WallpaperStyle::AuroraRibbon => 2u32,
                 WallpaperStyle::SpectrumBeams => 3u32,
             };
+            let packed_flags_w =
+                ((frame.snare_count % 2) as u32) | (if oled.oled_safe { 2u32 } else { 0u32 });
 
             let constants = WallpaperConstants {
                 stage_zones,
@@ -675,11 +872,20 @@ float4 ps_main(VSOut inp) : SV_TARGET {
                     1.0 / self.width.max(1) as f32,
                     1.0 / self.height.max(1) as f32,
                 ],
+                oled_drift: [oled.drift_x, oled.drift_y, oled.sun_dx, oled.grid_x_shift],
+                oled_grid: [
+                    oled.col_shift,
+                    oled.seg_shift,
+                    oled.star_shift_x,
+                    oled.star_shift_y,
+                ],
+                oled_hi: [hi_origin_1, hi_origin_2, oled.fade.clamp(0.0, 1.0), 0.0],
+                rave_params: [rave, kick_roll, (frame.kick_count % 4) as f32, 0.0],
                 flags: [
                     style_id,
                     if frame.blackout { 1 } else { 0 },
                     mon_count as u32,
-                    (frame.snare_count % 2) as u32,
+                    packed_flags_w,
                 ],
             };
 

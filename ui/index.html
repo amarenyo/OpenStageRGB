@@ -324,6 +324,10 @@
             </div>
             <div class="phase-stats">
               <div class="phase-stat">
+                <span class="phase-stat-label">CHARAKTER</span>
+                <span id="autoVibe" class="phase-stat-val vibe-balanced">--</span>
+              </div>
+              <div class="phase-stat">
                 <span class="phase-stat-label">BPM</span>
                 <span id="autoBpm" class="phase-stat-val">--</span>
               </div>
@@ -401,11 +405,15 @@
           <div class="style-cards" id="autoStyleCards">
             <button class="style-card active" data-style="concert">
               <span class="style-title">Concert (Arena)</span>
-              <span class="style-desc">Kontrastreiche Strophen, spannende Build-Ups zur Mitte, explosive Drop-Schockwellen &amp; Kick/Snare L/R-Punches.</span>
+              <span class="style-desc">Kontrastreiche Strophen, Build-Ups, Drop-Schockwellen &amp; automatischer Hardstyle-Overdrive.</span>
             </button>
             <button class="style-card" data-style="club">
               <span class="style-title">Club / Pulse</span>
               <span class="style-desc">Symmetrischer Bass-VU-Meter aus der Mitte, schnelle Chases, helle Snare-Kanten &amp; Drop-Wellen.</span>
+            </button>
+            <button class="style-card style-card-rave" data-style="rave">
+              <span class="style-title">Rave / Hardstyle</span>
+              <span class="style-desc">Defqon.1 / Qlimax Overdrive: 4-Takt-Kick-Slams, 10-Beam-Laser-Fächer, Kick-Roll-Strobes &amp; Screech-Sparks.</span>
             </button>
             <button class="style-card" data-style="ambient">
               <span class="style-title">Ambient</span>
@@ -437,6 +445,14 @@
             <p class="control-note">Jeder neue Drop startet mit frischer Konzert-Farbstimmung</p>
           </div>
           <input id="autoColorToggle" type="checkbox" checked />
+        </div>
+
+        <div class="control-block toggle-row">
+          <div>
+            <label for="autoSmoothToggle">Smooth-Song Erkennung (Balladen)</label>
+            <p class="control-note">Erkennt ruhige/emotionale Songs (z. B. Balladen) und schaltet automatisch auf sanfte Effekte ohne Strobes &amp; Hektik</p>
+          </div>
+          <input id="autoSmoothToggle" type="checkbox" checked />
         </div>
 
         <div class="control-block toggle-row">
@@ -614,8 +630,8 @@
             <button id="wpMasterBtn" class="btn btn-primary btn-sm">WALLPAPER STARTEN</button>
             <div class="rp-slider-row">
               <label for="wpBrightSlider">Helligkeit</label>
-              <input id="wpBrightSlider" type="range" min="10" max="100" value="85" />
-              <span id="wpBrightVal">85%</span>
+              <input id="wpBrightSlider" type="range" min="10" max="100" value="60" />
+              <span id="wpBrightVal">60%</span>
             </div>
             <div class="rp-slider-row">
               <label for="wpFpsSlider">FPS</label>
@@ -625,13 +641,17 @@
           </div>
 
           <div class="wp-toggles">
+            <label class="inline-toggle" title="True Black #000000, kontinuierlicher Pixel-Drift aller Elemente, Peak-/ABL-Begrenzung &amp; Auto-Blackout bei Stille">
+              <input id="wpOledToggle" type="checkbox" checked />
+              <span>OLED-Schutz (True Black, Drift &amp; Stille-Aus)</span>
+            </label>
             <label class="inline-toggle" title="Effekte laufen durchgehend vom linken bis zum rechten Monitor statt sich zu spiegeln">
               <input id="wpSpanToggle" type="checkbox" checked />
               <span>Alle Monitore überspannen (kein Spiegeln)</span>
             </label>
             <label class="inline-toggle">
               <input id="wpBoomToggle" type="checkbox" checked />
-              <span>100% Weiß bei BUUM!</span>
+              <span>Weiß-Blitz bei BUUM!</span>
             </label>
             <label class="inline-toggle" title="Pausiert automatisch bei Vollbild-Spielen / Videos (0% CPU)">
               <input id="wpFullscreenToggle" type="checkbox" checked />

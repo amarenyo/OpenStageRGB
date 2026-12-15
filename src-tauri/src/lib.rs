@@ -1464,9 +1464,14 @@ fn update_auto_config(runtime: State<'_, AppRuntime>, config: AutoConfig) -> Aut
     let clean = AutoConfig {
         enabled: config.enabled,
         style: config.style,
-        sensitivity: config.sensitivity.clamp(0.4, 2.2),
+        sensitivity: if config.sensitivity.is_finite() {
+            config.sensitivity.clamp(0.4, 2.2)
+        } else {
+            1.0
+        },
         auto_color_shift: config.auto_color_shift,
         strobe_on_drops: config.strobe_on_drops,
+        adaptive_smooth: config.adaptive_smooth,
     };
     {
         let mut guard = runtime

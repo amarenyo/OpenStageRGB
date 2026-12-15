@@ -1,4 +1,7 @@
-use crate::auto_mode::{AutoAnalysisState, AutoConfig, AutoStyle, MusicalPhase};
+use crate::auto_mode::{
+    effective_rave_drive, smooth_calm_factor, AutoAnalysisState, AutoConfig, AutoStyle,
+    MusicalPhase,
+};
 use crate::devices::{DeviceRole, MotionMode, RoleColorMode, RoleProfile, StageDevice};
 use crate::show::Show;
 use crate::state::{BaseScene, ConsoleState, LiveCue, Palette, Rgb};
@@ -887,6 +890,8 @@ fn render_laser_scan_bed(
     coords: &[f32],
     dev_hash: u64,
     palette: Palette,
+    calm: f32,
+    rave: f32,
     kick_env: f32,
     snare_env: f32,
     hat_env: f32,
@@ -894,40 +899,68 @@ fn render_laser_scan_bed(
 ) {
     let count = zones.len();
     let is_ambient = cfg.style == AutoStyle::Ambient;
+    let eff_calm = if is_ambient { 0.0 } else { calm.clamp(0.0, 1.0) };
+    let eff_rave = if is_ambient { 0.0 } else { rave.clamp(0.0, 1.0) };
+    // Never multiply `auto.motion_phase` by a varying `calm` (BeatDropAnalyzer already smoothly
+    // adjusts `motion_phase` speed so there are zero phase jumps!).
     let t = auto.motion_phase * profile.motion_speed * if is_ambient { 0.45 } else { 1.0 };
-    let intensity_boost = if is_ambient {
+    let base_boost = if is_ambient {
         0.65
     } else if auto.phase == MusicalPhase::Drop {
-        1.35
+        1.35 + eff_rave * 0.25
     } else if auto.phase == MusicalPhase::Chill {
         0.65
     } else {
-        1.0
+        1.0 + eff_rave * 0.20
     };
+    let intensity_boost = base_boost + (0.72 - base_boost) * eff_calm;
 
     // Keep phase frequency continuous (never multiply `t` by a step-changing phase factor!)
     let dev_phase_off = ((dev_hash & 0xFF) as f32) / 255.0 * TAU;
-    let kick_jump = if is_ambient {
+    let kick_jump = if is_ambient || eff_calm >= 0.45 {
         0.0
     } else {
-        (auto.kick_count.wrapping_mul(3) % 7) as f32 * 0.35
+        (auto.kick_count.wrapping_mul(3) % 7) as f32
+            * (0.35 + eff_rave * 0.28)
+            * (1.0 - eff_calm / 0.45)
     };
     let beam_a = (t * 1.35 + dev_phase_off + kick_jump).sin() * 0.5 + 0.5;
     let beam_b = (t * -1.95 + dev_phase_off * 1.7 + 1.4).sin() * 0.5 + 0.5;
+    // 3rd high-speed Hardstyle cross-beam that locks into converging V-sweeps during kick-rolls!
+    let beam_c = if auto.kick_roll_env > 0.25 {
+        let sweep = ((t * 4.2).sin() * 0.5 + 0.5) * 0.48;
+        if auto.kick_count % 2 == 0 {
+            0.5 - sweep
+        } else {
+            0.5 + sweep
+        }
+    } else {
+        (t * 2.85 - dev_phase_off * 0.9 + kick_jump * 1.4).sin() * 0.5 + 0.5
+    };
 
-    // Gentle shutter in Ambient; fast sharp laser shutter in Concert / Club
+    // Gentle steady spotlight in Ambient / Smooth songs; razor-sharp optical shutter in Hardstyle/Rave
     let shutter = if is_ambient {
         0.75
     } else {
-        let shutter_wave = ((t * 9.5).sin() * 0.5 + 0.5).powf(0.5);
-        (0.62 + 0.38 * shutter_wave + hat_env * profile.hat_react * 0.5).clamp(0.0, 1.0)
+        let shutter_wave = ((t * (9.5 + eff_rave * 5.0)).sin() * 0.5 + 0.5).powf(0.5);
+        let floor_s = 0.62 - eff_rave * 0.28;
+        let fast_shutter = (floor_s
+            + (1.0 - floor_s) * shutter_wave
+            + hat_env * profile.hat_react * 0.5
+            + kick_env * eff_rave * 0.45)
+            .clamp(0.0, 1.0);
+        fast_shutter + (0.76 - fast_shutter) * eff_calm
     };
 
     let bg = palette
         .primary
-        .scale((profile.base_level * 0.22 * intensity_boost).clamp(0.0, 0.18));
-    let beam_col = palette.secondary.lerp(palette.accent, 0.45 + hat_env * 0.45);
-    let beam_b_col = palette.accent.lerp(Rgb::WHITE, 0.35);
+        .scale((profile.base_level * (0.22 - eff_rave * 0.14).max(0.05) * intensity_boost).clamp(0.0, 0.18));
+    let beam_col =
+        palette
+            .secondary
+            .lerp(palette.accent, 0.45 + hat_env * 0.45 * (1.0 - eff_calm * 0.6));
+    let beam_b_col = palette.accent.lerp(Rgb::WHITE, (0.35 + eff_rave * 0.30) * (1.0 - eff_calm * 0.7));
+    let beam_c_col = palette.primary.lerp(Rgb::WHITE, 0.55);
 
     // Scale beam half-width cleanly to actual fixture zone spacing:
     // - 1-zone spotlight: tight 0.16 width so beams slice past with dark pauses between sweeps!
@@ -937,10 +970,11 @@ fn render_laser_scan_bed(
     } else {
         let span = (coords[count - 1] - coords[0]).abs().max(0.12);
         let zone_step = span / ((count - 1) as f32);
-        (zone_step * 1.35).clamp(0.06, 0.18)
+        (zone_step * (1.35 + eff_calm * 0.65 - eff_rave * 0.22)).clamp(0.055, 0.24)
     };
     let inv_w_a = 1.0 / beam_half_w;
     let inv_w_b = 1.0 / (beam_half_w * 0.92);
+    let inv_w_c = 1.0 / (beam_half_w * 0.78);
 
     for (i, pixel) in zones.iter_mut().enumerate() {
         let u = coords.get(i).copied().unwrap_or(0.5);
@@ -957,37 +991,55 @@ fn render_laser_scan_bed(
         if lit_b > 0.02 {
             col = col.screen_blend(beam_b_col, (lit_b * intensity_boost).clamp(0.0, 1.0));
         }
+        if eff_rave > 0.25 {
+            let d_c = (u - beam_c).abs();
+            let lit_c = (1.0 - d_c * inv_w_c).clamp(0.0, 1.0).powf(1.85)
+                * ((eff_rave - 0.25) / 0.75)
+                * (0.45 + kick_env * 0.55 + auto.kick_roll_env * 0.55);
+            if lit_c > 0.02 {
+                col = col.screen_blend(beam_c_col, lit_c.clamp(0.0, 1.0));
+            }
+        }
         *pixel = col;
     }
 
-    // Crisp laser flashes on Hi-Hat & Snare hits
-    let hat_hit = hat_env * profile.hat_react * if is_ambient { 0.55 } else { 1.0 };
+    // Crisp laser flashes on Hi-Hat & Snare hits (smoothly softened & tinted during smooth songs)
+    let hat_hit =
+        hat_env * profile.hat_react * if is_ambient { 0.55 } else { 1.0 - eff_calm * 0.78 };
     if hat_hit > 0.08 && count > 0 {
+        let hat_c = Rgb::WHITE.lerp(palette.accent, eff_calm);
         let idx1 = hat_zone_index(auto.hat_count, dev_hash, 5, 1, count);
-        zones[idx1] = zones[idx1].screen_blend(Rgb::WHITE, hat_hit.min(1.0));
+        zones[idx1] = zones[idx1].screen_blend(hat_c, hat_hit.min(1.0));
         if count >= 4 {
-            let idx2 = hat_zone_index(auto.hat_count, dev_hash, 7, 3, count);
-            zones[idx2] = zones[idx2].screen_blend(palette.accent, (hat_hit * 0.85).min(1.0));
-        }
-    }
-
-    let snare_hit = snare_env * profile.snare_react * if is_ambient { 0.45 } else { 1.0 };
-    if snare_hit > 0.06 {
-        let flash_c = palette.accent.lerp(Rgb::WHITE, 0.7);
-        for (i, p) in zones.iter_mut().enumerate() {
-            let parity = (i as u64).wrapping_add(auto.snare_count) % 2 == 0;
-            if count <= 2 || parity {
-                *p = p.screen_blend(flash_c, (snare_hit * 0.92).min(1.0));
+            let idx2_strength = (hat_hit * 0.85 * (1.0 - eff_calm)).min(1.0);
+            if idx2_strength > 0.04 {
+                let idx2 = hat_zone_index(auto.hat_count, dev_hash, 7, 3, count);
+                zones[idx2] = zones[idx2].screen_blend(palette.accent, idx2_strength);
             }
         }
     }
 
-    let sub_hit = kick_env * profile.sub_react;
+    let snare_hit =
+        snare_env * profile.snare_react * if is_ambient { 0.45 } else { 1.0 - eff_calm * 0.85 };
+    if snare_hit > 0.06 {
+        let flash_c = palette.accent.lerp(Rgb::WHITE, (0.7 + eff_rave * 0.22).min(0.95) * (1.0 - eff_calm * 0.8));
+        for (i, p) in zones.iter_mut().enumerate() {
+            let parity = (i as u64).wrapping_add(auto.snare_count) % 2 == 0;
+            let weight = if count <= 2 || parity { 1.0 } else { eff_calm };
+            let s = (snare_hit * 0.92 * weight).min(1.0);
+            if s > 0.02 {
+                *p = p.screen_blend(flash_c, s);
+            }
+        }
+    }
+
+    let sub_hit = kick_env * profile.sub_react * (1.0 - eff_calm * 0.35);
     if sub_hit > 0.06 {
+        let kick_c = palette.secondary.lerp(Rgb::WHITE, eff_rave * 0.50);
         for (i, p) in zones.iter_mut().enumerate() {
             let u = coords.get(i).copied().unwrap_or(0.5);
             let center = (1.0 - (u - 0.5).abs() * 1.8).clamp(0.0, 1.0);
-            *p = p.screen_blend(palette.secondary, (sub_hit * center * 0.75).min(1.0));
+            *p = p.screen_blend(kick_c, (sub_hit * center * (0.75 + eff_rave * 0.25)).min(1.0));
         }
     }
 }
@@ -999,15 +1051,18 @@ fn render_sparkle_bed(
     profile: &RoleProfile,
     dev_hash: u64,
     palette: Palette,
+    calm: f32,
+    rave: f32,
     kick_env: f32,
     snare_env: f32,
     hat_env: f32,
     zones: &mut [Rgb],
 ) {
     let count = zones.len();
+    let bg_scale = (0.12 - rave * 0.08).max(0.03);
     let base_bg = palette
         .primary
-        .scale((profile.base_level * (0.12 + auto.low_mid_level * 0.25)).clamp(0.0, 0.45));
+        .scale((profile.base_level * (bg_scale + auto.low_mid_level * 0.22)).clamp(0.0, 0.45));
     for p in zones.iter_mut() {
         *p = base_bg;
     }
@@ -1015,24 +1070,32 @@ fn render_sparkle_bed(
     let step = (auto.motion_phase * profile.motion_speed * 8.0) as u64;
     let trigger_energy = (snare_env * profile.snare_react)
         .max(hat_env * profile.hat_react * 0.9)
-        .max(kick_env * profile.sub_react * 0.8);
+        .max(kick_env * profile.sub_react * (0.8 + rave * 0.25))
+        .max(auto.kick_roll_env * rave * 0.95)
+        * (1.0 - calm * 0.78);
 
     if trigger_energy > 0.06 {
+        let base_thresh = if count <= 2 {
+            100.0f32
+        } else if auto.phase == MusicalPhase::Drop {
+            (68.0 + rave * 18.0).min(88.0)
+        } else {
+            (48.0 + rave * 20.0).min(76.0)
+        };
+        let calm_thresh = if count <= 2 { 55.0 } else { 22.0 };
+        let threshold = (base_thresh + (calm_thresh - base_thresh) * calm).round() as u64;
+
+        let snare_col = palette.accent.lerp(Rgb::WHITE, (0.75 + rave * 0.20).min(0.95) * (1.0 - calm));
+        let soft_col = palette.secondary.lerp(palette.accent, 0.5);
+        let col = if snare_env * profile.snare_react > 0.15 || (rave > 0.45 && kick_env > 0.4) {
+            snare_col.lerp(soft_col, calm)
+        } else {
+            soft_col
+        };
+
         for (i, p) in zones.iter_mut().enumerate() {
             let h = splitmix64(step.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ dev_hash ^ (i as u64));
-            let threshold = if count <= 2 {
-                100
-            } else if auto.phase == MusicalPhase::Drop {
-                68
-            } else {
-                48
-            };
             if (h % 100) < threshold {
-                let col = if snare_env * profile.snare_react > 0.15 {
-                    palette.accent.lerp(Rgb::WHITE, 0.75)
-                } else {
-                    palette.secondary.lerp(palette.accent, 0.5)
-                };
                 *p = p.screen_blend(col, trigger_energy.min(1.0));
             }
         }
@@ -1086,6 +1149,17 @@ fn render_auto_mode(
         .map(|t| (-now.duration_since(t).as_secs_f32() * 18.0).exp())
         .unwrap_or(0.0);
 
+    // Smooth-song / ballad attenuation (`0.0` on Techno/EDM, `1.0` on ballads like "No Time To Die")
+    let calm = if cfg.adaptive_smooth && cfg.style != AutoStyle::Ambient {
+        smooth_calm_factor(auto.smoothness)
+    } else {
+        0.0
+    };
+    // Hardstyle / Rawstyle / Festival Rave overdrive (`0.0..1.0`, auto-detected or explicit `Rave` style!)
+    let rave = effective_rave_drive(auto, cfg);
+    let allow_strobe_now =
+        cfg.style != AutoStyle::Ambient && cfg.strobe_on_drops && profile.allow_strobe && calm < 0.35;
+
     // -----------------------------------------------------------------------
     // BIG-MOMENTS-ONLY MODE (Arena White Blinders / Impact Fixtures!)
     // Stays completely DARK during Chill/Groove; illuminates ONLY on Build-Up
@@ -1093,14 +1167,29 @@ fn render_auto_mode(
     // -----------------------------------------------------------------------
     if profile.only_big_moments {
         match auto.phase {
-            MusicalPhase::Chill | MusicalPhase::Groove | MusicalPhase::Silence => {
+            MusicalPhase::Chill | MusicalPhase::Silence => {
                 // Stay in ambush (pure black) until a truly big moment hits
+            }
+            MusicalPhase::Groove => {
+                // In dedicated Rave / Hardstyle Overdrive, fire tight bar-downbeat blinder punches every 4th kick!
+                if rave > 0.55 && auto.kick_count % 4 == 0 && kick_env > 0.20 && profile.drop_react > 0.01 {
+                    let punch = kick_env.powf(2.0) * profile.drop_react * ((rave - 0.55) / 0.45) * 0.80;
+                    let col = boom_blast_color(profile);
+                    for p in zones.iter_mut() {
+                        *p = p.screen_blend(col, punch.clamp(0.0, 1.0));
+                    }
+                }
             }
             MusicalPhase::Buildup => {
                 let t = auto.buildup_tension.clamp(0.0, 1.0);
-                if t > 0.65 {
-                    let glow = ((t - 0.65) / 0.35).powf(2.0) * 0.55;
-                    let col = palette.accent.scale(glow);
+                if t > 0.60 {
+                    let glow = ((t - 0.60) / 0.40).powf(1.8) * (0.55 + rave * 0.35 - calm * 0.22);
+                    let shutter = if rave > 0.35 && t > 0.72 {
+                        if auto.buildup_phase < 0.45 { 1.0 } else { 0.15 }
+                    } else {
+                        1.0
+                    };
+                    let col = palette.accent.lerp(Rgb::WHITE, rave * 0.45).scale((glow * shutter).clamp(0.0, 1.0));
                     for p in zones.iter_mut() {
                         *p = col;
                     }
@@ -1111,26 +1200,53 @@ fn render_auto_mode(
                 if let Some(drop_t) = auto.last_drop_at {
                     let dt = now.duration_since(drop_t).as_secs_f32();
                     if dt < 1.1 && profile.drop_react > 0.01 {
-                        apply_blinder_drop_swell(dt, palette, profile.drop_react, zones);
+                        let punch_w = 1.0 - calm;
+                        if punch_w > 0.01 {
+                            apply_blinder_drop_swell(
+                                dt,
+                                palette,
+                                profile.drop_react * punch_w,
+                                zones,
+                            );
+                        }
+                        if calm > 0.01 {
+                            let swell = (-dt * 2.1).exp() * 0.45 * profile.drop_react * calm;
+                            for p in zones.iter_mut() {
+                                *p = p.screen_blend(palette.accent, swell.clamp(0.0, 1.0));
+                            }
+                        }
                     }
                 }
-                // Optional heavy drop downbeat pulses if user raised sub_react or drop_react
+                // Optional heavy drop downbeat pulses + crisp white-hot bar-downbeat blinder slams in Hardstyle!
                 let drop_pulse = (kick_env * profile.sub_react)
                     .max(if auto.kick_count % 4 == 0 {
-                        kick_env * profile.drop_react * 0.55
+                        kick_env * profile.drop_react * (0.55 + rave * 0.40)
                     } else {
                         0.0
-                    });
+                    })
+                    * (1.0 - calm * 0.70);
                 if drop_pulse > 0.05 {
+                    let col = if rave > 0.45 && auto.kick_count % 4 == 0 {
+                        palette.secondary.lerp(boom_blast_color(profile), ((rave - 0.45) / 0.55).clamp(0.0, 1.0))
+                    } else {
+                        palette.secondary
+                    };
                     for p in zones.iter_mut() {
-                        *p = p.screen_blend(palette.secondary, drop_pulse.clamp(0.0, 1.0));
+                        *p = p.screen_blend(col, drop_pulse.clamp(0.0, 1.0));
+                    }
+                }
+                if rave > 0.45 && auto.kick_roll_env > 0.30 && profile.drop_react > 0.01 {
+                    let roll_hit = (auto.kick_roll_env * rave * profile.drop_react * 0.85).clamp(0.0, 1.0);
+                    let col = boom_blast_color(profile);
+                    for p in zones.iter_mut() {
+                        *p = p.screen_blend(col, roll_hit);
                     }
                 }
             }
         }
 
-        // Peak strobe if user explicitly enabled allow_strobe on a Blinder (NEVER in Ambient!)
-        if cfg.style != AutoStyle::Ambient && cfg.strobe_on_drops && profile.allow_strobe {
+        // Peak strobe if user explicitly enabled allow_strobe on a Blinder (NEVER in Ambient or Smooth songs!)
+        if allow_strobe_now {
             if let Some(st_t) = auto.last_peak_strobe_at {
                 let dt = now.duration_since(st_t).as_secs_f32();
                 if dt < 0.32 {
@@ -1138,7 +1254,7 @@ fn render_auto_mode(
                         dt,
                         target_fps,
                         min_packet_gap_ms,
-                        strobe_hz.min(12.0),
+                        strobe_hz.min(14.0),
                         palette,
                         zones,
                     );
@@ -1146,16 +1262,26 @@ fn render_auto_mode(
             }
         }
 
-        // Massive "BUUM!" impact -> full 100% Blinder blast (softer bloom in Ambient)!
+        // Massive "BUUM!" impact -> full 100% Blinder blast (soft cinematic bloom in Ambient / Smooth songs)!
         if profile.boom_react > 0.01 {
             if let Some(boom_t) = auto.last_boom_at {
                 let dt = now.duration_since(boom_t).as_secs_f32();
                 if dt < 0.48 {
-                    let blast_col = boom_blast_color(profile);
+                    let raw_blast = boom_blast_color(profile);
+                    let tint = if cfg.style == AutoStyle::Ambient {
+                        0.55
+                    } else {
+                        (calm * 0.85).clamp(0.0, 0.85)
+                    };
+                    let blast_col = if tint > 0.05 {
+                        raw_blast.lerp(palette.accent, tint)
+                    } else {
+                        raw_blast
+                    };
                     let strength = if cfg.style == AutoStyle::Ambient {
                         profile.boom_react * 0.55
                     } else {
-                        profile.boom_react
+                        profile.boom_react * (1.0 - calm * 0.65)
                     };
                     apply_boom_white_flash(dt, blast_col, strength, zones);
                 }
@@ -1170,27 +1296,48 @@ fn render_auto_mode(
     let phase_t = auto.motion_phase * profile.motion_speed;
     let bed_scale = profile.base_level;
 
-    // Dedicated Motion Modes (LaserScan / Sparkle / PulseVu / StaticHold) or classic Style Wave
-    if auto.phase == MusicalPhase::Buildup && cfg.style != AutoStyle::Ambient {
+    // Dedicated Motion Modes (LaserScan / Sparkle / PulseVu / StaticHold) or classic Style Wave.
+    // During Buildup, smoothly crossfade between energetic `render_auto_buildup` and the calm bed
+    // across `calm ∈ [0..1]` so there is NEVER a blackout dead-zone or abrupt step jump!
+    if auto.phase == MusicalPhase::Buildup && cfg.style != AutoStyle::Ambient && calm < 0.999 {
         render_auto_buildup(
             auto,
             palette,
             coords,
             profile,
-            snare_env * profile.snare_react,
+            snare_env * profile.snare_react * (1.0 - calm * 0.75),
             zones,
         );
+        if calm > 0.001 {
+            let mut smooth_buf = vec![Rgb::BLACK; count];
+            render_smooth_wave_bed(
+                auto,
+                cfg.style == AutoStyle::Ambient,
+                profile,
+                coords,
+                dev_hash,
+                palette,
+                phase_t,
+                kick_env,
+                hat_env,
+                &mut smooth_buf,
+            );
+            for (dst, src) in zones.iter_mut().zip(smooth_buf.iter()) {
+                *dst = dst.lerp(*src, calm);
+            }
+        }
     } else {
         match profile.motion_mode {
             MotionMode::LaserScan => {
                 render_laser_scan_bed(
-                    auto, cfg, profile, coords, dev_hash, palette, kick_env, snare_env, hat_env,
-                    zones,
+                    auto, cfg, profile, coords, dev_hash, palette, calm, rave, kick_env, snare_env,
+                    hat_env, zones,
                 );
             }
             MotionMode::Sparkle => {
                 render_sparkle_bed(
-                    auto, profile, dev_hash, palette, kick_env, snare_env, hat_env, zones,
+                    auto, profile, dev_hash, palette, calm, rave, kick_env, snare_env, hat_env,
+                    zones,
                 );
             }
             MotionMode::StaticHold => {
@@ -1208,23 +1355,25 @@ fn render_auto_mode(
                     *p = col;
                 }
                 if kick_env * profile.sub_react > 0.05 {
-                    let s = (kick_env * profile.sub_react * 0.75).clamp(0.0, 1.0);
+                    let s = (kick_env * profile.sub_react * (0.75 - calm * 0.35)).clamp(0.0, 1.0);
                     for p in zones.iter_mut() {
                         *p = p.screen_blend(palette.secondary, s);
                     }
                 }
-                if snare_env * profile.snare_react > 0.05 {
-                    apply_flash((snare_env * profile.snare_react * 0.85).min(1.0), palette, zones);
+                let snare_s = snare_env * profile.snare_react * (1.0 - calm * 0.88);
+                if snare_s > 0.05 {
+                    apply_flash((snare_s * 0.85).min(1.0), palette, zones);
                 }
-                if hat_env * profile.hat_react > 0.08 {
-                    let s = (hat_env * profile.hat_react * 0.55).min(1.0);
+                let hat_s = hat_env * profile.hat_react * (1.0 - calm * 0.75);
+                if hat_s > 0.08 {
+                    let s = (hat_s * 0.55).min(1.0);
                     let idx = hat_zone_index(auto.hat_count, dev_hash, 3, 1, count);
                     zones[idx] = zones[idx].screen_blend(palette.accent, s);
                 }
             }
             MotionMode::PulseVu => {
                 let reactive_vu = (auto.sub_level * profile.sub_react * 0.78
-                    + kick_env * profile.sub_react * 0.38)
+                    + kick_env * profile.sub_react * 0.38 * (1.0 - calm * 0.45))
                     .clamp(0.0, 1.0);
                 let vu_reach = (bed_scale * 0.14 + reactive_vu).clamp(0.0, 1.0);
                 let bed_floor = 0.08 * bed_scale;
@@ -1255,20 +1404,22 @@ fn render_auto_mode(
                         .lerp(palette.secondary, chase)
                         .scale((bed_floor + vu_lit * vu_gain).clamp(0.0, 1.0));
                 }
-                if kick_env * profile.sub_react > 0.05 {
+                let kick_punch = kick_env * profile.sub_react * (1.0 - calm * 0.90);
+                if kick_punch > 0.05 {
                     let left = auto.kick_count % 2 == 1;
                     apply_half_hit(
                         left,
-                        kick_env * profile.sub_react * 0.9,
+                        kick_punch * 0.9,
                         palette,
                         coords,
                         role,
                         zones,
                     );
                 }
-                if snare_env * profile.snare_react > 0.05 {
+                let snare_punch = snare_env * profile.snare_react * (1.0 - calm * 0.88);
+                if snare_punch > 0.05 {
                     apply_snare_edges(
-                        snare_env * profile.snare_react * 0.9,
+                        snare_punch * 0.9,
                         palette,
                         coords,
                         role,
@@ -1276,10 +1427,11 @@ fn render_auto_mode(
                         zones,
                     );
                 }
-                if hat_env * profile.hat_react > 0.08 {
+                let hat_pop = hat_env * profile.hat_react * (1.0 - calm * 0.78);
+                if hat_pop > 0.08 {
                     let idx = hat_zone_index(auto.hat_count, dev_hash, 7, 0, count);
-                    zones[idx] = zones[idx]
-                        .screen_blend(Rgb::WHITE, (hat_env * profile.hat_react * 0.75).min(1.0));
+                    let hat_c = Rgb::WHITE.lerp(palette.accent, calm);
+                    zones[idx] = zones[idx].screen_blend(hat_c, (hat_pop * 0.75).min(1.0));
                 }
             }
             MotionMode::Wave => {
@@ -1292,6 +1444,8 @@ fn render_auto_mode(
                     dev_hash,
                     palette,
                     phase_t,
+                    calm,
+                    rave,
                     kick_env,
                     snare_env,
                     hat_env,
@@ -1300,24 +1454,39 @@ fn render_auto_mode(
             }
         }
 
-        // Peak Strobe burst on heavy Kick+Snare double hits (NEVER in Ambient!)
-        if cfg.style != AutoStyle::Ambient && cfg.strobe_on_drops && profile.allow_strobe {
+        // Peak Strobe burst on heavy Kick+Snare double hits, 8-kick Hardstyle bar-drops, or kick-rolls
+        // (NEVER in Ambient or Smooth songs; always Wi-Fi-safe via apply_strobe!)
+        if allow_strobe_now {
+            let mut strobed = false;
             if let Some(st_t) = auto.last_peak_strobe_at {
                 let dt = now.duration_since(st_t).as_secs_f32();
-                if dt < 0.34 {
+                let dur = if rave > 0.55 { 0.38 } else { 0.34 };
+                if dt < dur {
                     apply_strobe(
                         dt,
                         target_fps,
                         min_packet_gap_ms,
-                        strobe_hz.min(12.0),
+                        strobe_hz.min(14.0),
                         palette,
                         zones,
                     );
+                    strobed = true;
                 }
+            }
+            if !strobed && rave >= 0.50 && auto.kick_roll_env > 0.52 && auto.phase == MusicalPhase::Drop {
+                apply_strobe(
+                    auto.motion_phase * 0.25,
+                    target_fps,
+                    min_packet_gap_ms,
+                    strobe_hz.min(14.0),
+                    palette,
+                    zones,
+                );
             }
         }
 
-        // Drop Shockwave (scaled by profile.drop_react)
+        // Drop Shockwave: continuously blends energetic shockwave (1 - calm) into warm cinematic
+        // accent bloom (calm) with zero pop-in or discontinuity!
         if profile.drop_react > 0.01 {
             if let Some(drop_t) = auto.last_drop_at {
                 let dt = now.duration_since(drop_t).as_secs_f32();
@@ -1328,8 +1497,17 @@ fn render_auto_mode(
                             *pixel = pixel.screen_blend(palette.accent, bloom);
                         }
                     }
-                } else if dt < 0.78 {
-                    apply_drop(dt, palette, coords, profile.drop_react, zones);
+                } else {
+                    let shock_w = 1.0 - calm;
+                    if shock_w > 0.01 && dt < 0.78 {
+                        apply_drop(dt, palette, coords, profile.drop_react * shock_w, zones);
+                    }
+                    if calm > 0.01 && dt < 1.05 {
+                        let bloom = (-dt * 2.5).exp() * 0.58 * profile.drop_react * calm;
+                        for pixel in zones.iter_mut() {
+                            *pixel = pixel.screen_blend(palette.accent, bloom);
+                        }
+                    }
                 }
             }
         }
@@ -1337,18 +1515,31 @@ fn render_auto_mode(
 
     if profile.smooth_wash {
         smooth_for_wash(zones, 0.65);
+    } else if calm > 0.50 {
+        smooth_for_wash(zones, ((calm - 0.50) * 1.10).clamp(0.0, 0.55));
     }
 
-    // Massive "BUUM!" / Drop impact -> 100% pure white (or custom/warm) blast, softened in Ambient!
+    // Massive "BUUM!" / Drop impact -> 100% pure white blast in energetic songs,
+    // softened warm palette-accent cinematic swell in Ambient / Smooth songs!
     if profile.boom_react > 0.01 {
         if let Some(boom_t) = auto.last_boom_at {
             let dt = now.duration_since(boom_t).as_secs_f32();
             if dt < 0.42 {
-                let blast_col = boom_blast_color(profile);
+                let raw_blast = boom_blast_color(profile);
+                let tint = if cfg.style == AutoStyle::Ambient {
+                    0.55
+                } else {
+                    (calm * 0.85).clamp(0.0, 0.85)
+                };
+                let blast_col = if tint > 0.05 {
+                    raw_blast.lerp(palette.accent, tint)
+                } else {
+                    raw_blast
+                };
                 let strength = if cfg.style == AutoStyle::Ambient {
                     profile.boom_react * 0.55
                 } else {
-                    profile.boom_react
+                    profile.boom_react * (1.0 - calm * 0.65)
                 };
                 apply_boom_white_flash(dt, blast_col, strength, zones);
             }
@@ -1356,11 +1547,65 @@ fn render_auto_mode(
     }
 }
 
-/// Classic Concert / Club / Ambient wave-based Auto Mode rendering driven by `RoleProfile` weights.
+/// Lush, smooth flowing wave bed used for `Ambient` style and seamlessly crossfaded in
+/// when `adaptive_smooth` detects a ballad / cinematic song.
 #[allow(clippy::too_many_arguments)]
-fn render_wave_auto_style(
+fn render_smooth_wave_bed(
     auto: &AutoAnalysisState,
-    cfg: &AutoConfig,
+    is_ambient: bool,
+    profile: &RoleProfile,
+    coords: &[f32],
+    dev_hash: u64,
+    palette: Palette,
+    phase_t: f32,
+    kick_env: f32,
+    hat_env: f32,
+    zones: &mut [Rgb],
+) {
+    let count = zones.len();
+    let bed_scale = profile.base_level;
+    let sub_k = kick_env * profile.sub_react;
+    let hat_k = hat_env * profile.hat_react;
+
+    for (i, pixel) in zones.iter_mut().enumerate() {
+        let u = coords.get(i).copied().unwrap_or(0.5);
+        let wave = ((u * 1.2 - phase_t * 0.28) * TAU).sin() * 0.5 + 0.5;
+        let base_level = if is_ambient {
+            (0.18 + auto.total_level * 0.45 + auto.sub_level * profile.sub_react * 0.30) * bed_scale
+        } else {
+            (0.18
+                + auto.total_level * 0.42
+                + auto.low_mid_level * 0.14
+                + auto.sub_level * profile.sub_react * 0.28)
+                * bed_scale
+        };
+        let mut col = palette
+            .primary
+            .lerp(palette.secondary, wave)
+            .scale(base_level.clamp(0.0, 0.95));
+        if sub_k > 0.05 {
+            let center = (1.0 - (u - 0.5).abs() * 1.6).clamp(0.0, 1.0);
+            col = col.screen_blend(
+                palette.secondary,
+                sub_k * center * if is_ambient { 0.55 } else { 0.48 },
+            );
+        }
+        *pixel = col;
+    }
+    let gentle_hat = hat_k * if is_ambient { 0.55 } else { 0.35 };
+    if gentle_hat > 0.08 && count > 0 {
+        let idx = hat_zone_index(auto.hat_count, dev_hash, 3, 1, count);
+        zones[idx] = zones[idx].screen_blend(palette.accent, gentle_hat.min(1.0));
+    }
+}
+
+/// Defqon.1 / Qlimax-style high-contrast Hardstyle festival choreography:
+/// dark negative-space valleys between kicks so every 150 BPM kick explodes with alternating
+/// 4-beat geometry (Center-Out Shockwave -> Left/Quarter Slam -> Outer Pinch-In -> Right/Quarter Slam),
+/// multi-zone cyber screech sparks, and converging kick-roll machine-gun sweeps!
+#[allow(clippy::too_many_arguments)]
+fn render_hardstyle_rave_wave(
+    auto: &AutoAnalysisState,
     role: DeviceRole,
     profile: &RoleProfile,
     coords: &[f32],
@@ -1373,33 +1618,168 @@ fn render_wave_auto_style(
     zones: &mut [Rgb],
 ) {
     let count = zones.len();
+    if count == 0 {
+        return;
+    }
+    let bed_scale = profile.base_level;
+    let sub_k = (kick_env * profile.sub_react).clamp(0.0, 1.0);
+    let snare_k = (snare_env * profile.snare_react).clamp(0.0, 1.0);
+    let hat_k = (hat_env * profile.hat_react).clamp(0.0, 1.0);
+    let is_drop = auto.phase == MusicalPhase::Drop;
+
+    // Deep high-contrast dark stage bed between kicks so every slam pops like Qlimax!
+    let dark_floor = if is_drop { 0.06 } else { 0.08 };
+    let kick_flash = sub_k.powf(0.72);
+    let beat_in_bar = auto.kick_count % 4;
+    let shock_rad = (1.0 - kick_env.clamp(0.0, 1.0)) * 1.12;
+
+    for (i, pixel) in zones.iter_mut().enumerate() {
+        let u = coords.get(i).copied().unwrap_or(0.5);
+        let dist_c = (u - 0.5).abs() * 2.0; // 0 at center, 1 at outer edges
+        let laser_chase = ((dist_c * 2.4 - phase_t * 1.95) * TAU).sin() * 0.5 + 0.5;
+
+        let mut col = palette
+            .primary
+            .lerp(palette.secondary, laser_chase)
+            .scale(((dark_floor + laser_chase * 0.14 * auto.total_level) * bed_scale).clamp(0.0, 0.35));
+
+        if kick_flash > 0.04 {
+            match beat_in_bar {
+                0 => {
+                    // Beat 1 (Bar Downbeat): Blazing Center-Out Shockwave Ring + White Core!
+                    let ring = (1.0 - (dist_c - shock_rad).abs() * 3.8).clamp(0.0, 1.0);
+                    let core = (1.0 - dist_c * 1.35).clamp(0.0, 1.0) * kick_flash;
+                    let c_ring = palette.accent.lerp(Rgb::WHITE, 0.72);
+                    col = col.screen_blend(c_ring, (ring * kick_flash * 1.15).clamp(0.0, 1.0));
+                    col = col.screen_blend(Rgb::WHITE, (core * 0.65).clamp(0.0, 1.0));
+                }
+                1 => {
+                    // Beat 2: Hard Left-Wing / Odd-Quarter Slam (opposite side stays dark for contrast!)
+                    let quarter = ((u * 4.0).floor() as i32).clamp(0, 3);
+                    let hit = match role {
+                        DeviceRole::LeftWing => true,
+                        DeviceRole::RightWing => false,
+                        _ => u < 0.5 || quarter == 2,
+                    };
+                    if hit || count == 1 {
+                        let edge_hot = if (u - 0.5).abs() < 0.12 { 0.85 } else { 0.45 };
+                        let c_hit = palette.secondary.lerp(Rgb::WHITE, edge_hot * kick_flash);
+                        col = col.screen_blend(c_hit, kick_flash);
+                    }
+                }
+                2 => {
+                    // Beat 3: Outer-Edge Reverse-Bass Pinch-In toward center!
+                    let pinch_pos = 1.0 - shock_rad * 0.85;
+                    let band = (1.0 - (dist_c - pinch_pos).abs() * 3.2).clamp(0.0, 1.0);
+                    let c_pinch = palette.primary.lerp(palette.accent, 0.65).lerp(Rgb::WHITE, 0.45);
+                    col = col.screen_blend(c_pinch, (band * kick_flash * 1.1).clamp(0.0, 1.0));
+                }
+                _ => {
+                    // Beat 4: Hard Right-Wing / Even-Quarter Slam!
+                    let quarter = ((u * 4.0).floor() as i32).clamp(0, 3);
+                    let hit = match role {
+                        DeviceRole::RightWing => true,
+                        DeviceRole::LeftWing => false,
+                        _ => u >= 0.5 || quarter == 1,
+                    };
+                    if hit || count == 1 {
+                        let edge_hot = if (u - 0.5).abs() < 0.12 { 0.85 } else { 0.50 };
+                        let c_hit = palette.accent.lerp(Rgb::WHITE, edge_hot * kick_flash);
+                        col = col.screen_blend(c_hit, kick_flash);
+                    }
+                }
+            }
+        }
+
+        // Kick-roll converging machine-gun laser blades!
+        if auto.kick_roll_env > 0.15 {
+            let roll_pos = 1.0 - ((phase_t * 3.8).fract());
+            let blade = (1.0 - (dist_c - roll_pos).abs() * 4.8).clamp(0.0, 1.0);
+            if blade > 0.05 {
+                let roll_c = palette.accent.lerp(Rgb::WHITE, 0.78);
+                col = col.screen_blend(roll_c, (blade * auto.kick_roll_env).clamp(0.0, 1.0));
+            }
+        }
+
+        *pixel = col;
+    }
+
+    // Hardstyle Screech / Snare razor-sharp edge flash + alternating cyber sparks
+    if snare_k > 0.05 {
+        apply_snare_edges((snare_k * 1.0).min(1.0), palette, coords, role, profile, zones);
+        if count >= 4 && snare_k > 0.25 {
+            let spark_n = (count / 4).clamp(2, 6);
+            let step = auto.snare_count.wrapping_mul(17) ^ dev_hash;
+            for k in 0..spark_n {
+                let idx = (splitmix64(step.wrapping_add(k as u64)) % (count as u64)) as usize;
+                zones[idx] = zones[idx].screen_blend(Rgb::WHITE, (snare_k * 0.92).min(1.0));
+            }
+        }
+    }
+
+    // Multi-zone electric Hi-Hat / High-Screech glitch sparks
+    if hat_k > 0.07 {
+        let spark_n = if count >= 8 { 3 } else { 1 };
+        for k in 0..spark_n {
+            let idx = hat_zone_index(auto.hat_count, dev_hash, 5 + (k as u64) * 2, k as u64, count);
+            let c = if k == 0 { Rgb::WHITE } else { palette.accent.lerp(Rgb::WHITE, 0.5) };
+            zones[idx] = zones[idx].screen_blend(c, (hat_k * 0.90).min(1.0));
+        }
+    }
+}
+
+/// Classic Concert / Club / Rave / Ambient wave-based Auto Mode rendering driven by `RoleProfile` weights.
+#[allow(clippy::too_many_arguments)]
+fn render_wave_auto_style(
+    auto: &AutoAnalysisState,
+    cfg: &AutoConfig,
+    role: DeviceRole,
+    profile: &RoleProfile,
+    coords: &[f32],
+    dev_hash: u64,
+    palette: Palette,
+    phase_t: f32,
+    calm: f32,
+    rave: f32,
+    kick_env: f32,
+    snare_env: f32,
+    hat_env: f32,
+    zones: &mut [Rgb],
+) {
+    let count = zones.len();
     let bed_scale = profile.base_level;
     let sub_k = kick_env * profile.sub_react;
     let snare_k = snare_env * profile.snare_react;
     let hat_k = hat_env * profile.hat_react;
 
+    if cfg.style == AutoStyle::Ambient {
+        render_smooth_wave_bed(
+            auto, true, profile, coords, dev_hash, palette, phase_t, kick_env, hat_env, zones,
+        );
+        return;
+    }
+
+    // Continuous smooth crossfade into the ballad wave bed (`smooth_mix: 0 -> 1` across `calm ∈ [0.25..0.80]`)
+    // eliminates any phase jump or brightness step when transitioning between genres!
+    let smooth_mix = ((calm - 0.25) / 0.55).clamp(0.0, 1.0);
+    if smooth_mix >= 0.999 {
+        render_smooth_wave_bed(
+            auto, false, profile, coords, dev_hash, palette, phase_t, kick_env, hat_env, zones,
+        );
+        return;
+    }
+
+    let punch_scale = 1.0 - calm;
+    let hat_col = Rgb::WHITE.lerp(palette.accent, calm);
+
     match cfg.style {
-        AutoStyle::Ambient => {
-            for (i, pixel) in zones.iter_mut().enumerate() {
-                let u = coords.get(i).copied().unwrap_or(0.5);
-                let wave = ((u * 1.2 - phase_t * 0.28) * TAU).sin() * 0.5 + 0.5;
-                let base_level =
-                    (0.18 + auto.total_level * 0.45 + auto.sub_level * profile.sub_react * 0.30)
-                        * bed_scale;
-                let mut col = palette
-                    .primary
-                    .lerp(palette.secondary, wave)
-                    .scale(base_level.clamp(0.0, 0.95));
-                if sub_k > 0.05 {
-                    let center = (1.0 - (u - 0.5).abs() * 1.6).clamp(0.0, 1.0);
-                    col = col.screen_blend(palette.secondary, sub_k * center * 0.55);
-                }
-                *pixel = col;
-            }
-            if hat_k > 0.08 {
-                let idx = hat_zone_index(auto.hat_count, dev_hash, 3, 1, count);
-                zones[idx] = zones[idx].screen_blend(palette.accent, (hat_k * 0.55).min(1.0));
-            }
+        AutoStyle::Ambient => {}
+
+        AutoStyle::Rave => {
+            render_hardstyle_rave_wave(
+                auto, role, profile, coords, dev_hash, palette, phase_t, kick_env, snare_env,
+                hat_env, zones,
+            );
         }
 
         AutoStyle::Club => {
@@ -1415,17 +1795,24 @@ fn render_wave_auto_style(
                     .lerp(palette.secondary, chase)
                     .scale(((0.10 + vu_lit * 0.85) * bed_scale).clamp(0.0, 1.0));
             }
-            if snare_k > 0.05 {
-                apply_snare_edges((snare_k * 0.9).min(1.0), palette, coords, role, profile, zones);
+            if snare_k * punch_scale > 0.05 {
+                apply_snare_edges(
+                    (snare_k * punch_scale * 0.9).min(1.0),
+                    palette,
+                    coords,
+                    role,
+                    profile,
+                    zones,
+                );
             }
-            if hat_k > 0.08 {
+            if hat_k * punch_scale > 0.08 {
                 let idx = hat_zone_index(auto.hat_count, dev_hash, 7, 0, count);
-                zones[idx] = zones[idx].screen_blend(Rgb::WHITE, (hat_k * 0.75).min(1.0));
+                zones[idx] = zones[idx].screen_blend(hat_col, (hat_k * punch_scale * 0.75).min(1.0));
             }
         }
 
         AutoStyle::Concert => match auto.phase {
-            MusicalPhase::Chill => {
+            MusicalPhase::Chill | MusicalPhase::Buildup => {
                 for (i, pixel) in zones.iter_mut().enumerate() {
                     let u = coords.get(i).copied().unwrap_or(0.5);
                     let wave = ((u * 1.3 - phase_t * 0.35) * TAU).sin() * 0.5 + 0.5;
@@ -1465,23 +1852,37 @@ fn render_wave_auto_style(
                             let u = coords.get(i).copied().unwrap_or(0.5);
                             let center = (1.0 - (u - 0.5).abs() * 1.7).clamp(0.0, 1.0);
                             *pixel = pixel.screen_blend(
-                                palette.secondary.lerp(Rgb::WHITE, 0.45),
+                                palette.secondary.lerp(Rgb::WHITE, 0.45 * punch_scale),
                                 (sub_k * center).min(1.0),
                             );
                         }
-                    } else {
+                    } else if sub_k * punch_scale > 0.04 {
                         let left = auto.kick_count % 2 == 1;
-                        apply_half_hit(left, (sub_k * 0.85).min(1.0), palette, coords, role, zones);
+                        apply_half_hit(
+                            left,
+                            (sub_k * punch_scale * 0.85).min(1.0),
+                            palette,
+                            coords,
+                            role,
+                            zones,
+                        );
                     }
                 }
 
-                if snare_k > 0.04 {
-                    apply_snare_edges((snare_k * 0.95).min(1.0), palette, coords, role, profile, zones);
+                if snare_k * punch_scale > 0.04 {
+                    apply_snare_edges(
+                        (snare_k * punch_scale * 0.95).min(1.0),
+                        palette,
+                        coords,
+                        role,
+                        profile,
+                        zones,
+                    );
                 }
 
-                if hat_k > 0.08 {
+                if hat_k * punch_scale > 0.08 {
                     let idx = hat_zone_index(auto.hat_count, dev_hash, 3, 1, count);
-                    zones[idx] = zones[idx].screen_blend(Rgb::WHITE, (hat_k * 0.80).min(1.0));
+                    zones[idx] = zones[idx].screen_blend(hat_col, (hat_k * punch_scale * 0.80).min(1.0));
                 }
             }
 
@@ -1500,23 +1901,69 @@ fn render_wave_auto_style(
                         .scale(energy);
                 }
 
-                if sub_k > 0.04 {
+                if sub_k * punch_scale > 0.04 {
                     let left = auto.kick_count % 2 == 0;
-                    apply_half_hit(left, sub_k.min(1.0), palette, coords, role, zones);
+                    apply_half_hit(left, (sub_k * punch_scale).min(1.0), palette, coords, role, zones);
                 }
 
-                if snare_k > 0.05 {
-                    apply_flash((snare_k * 0.85).min(1.0), palette, zones);
+                if snare_k * punch_scale > 0.05 {
+                    apply_flash((snare_k * punch_scale * 0.85).min(1.0), palette, zones);
                 }
 
-                if hat_k > 0.08 {
+                if hat_k * punch_scale > 0.08 {
                     let idx = hat_zone_index(auto.hat_count, dev_hash, 5, 1, count);
-                    zones[idx] = zones[idx].screen_blend(Rgb::WHITE, (hat_k * 0.75).min(1.0));
+                    zones[idx] = zones[idx].screen_blend(hat_col, (hat_k * punch_scale * 0.75).min(1.0));
                 }
             }
 
-            MusicalPhase::Buildup | MusicalPhase::Silence => {}
+            MusicalPhase::Silence => {}
         },
+    }
+
+    // Auto-Overdrive crossfade: even in Concert or Club style, when a fat Hardstyle/Hardcore
+    // drop/groove hits (`rave > 0.35`), seamlessly blend in the Defqon.1 choreography!
+    if matches!(cfg.style, AutoStyle::Concert | AutoStyle::Club)
+        && matches!(auto.phase, MusicalPhase::Drop | MusicalPhase::Groove)
+    {
+        let rave_mix = ((rave - 0.35) / 0.45).clamp(0.0, 1.0) * (1.0 - smooth_mix);
+        if rave_mix > 0.01 {
+            let mut rave_buf = vec![Rgb::BLACK; count];
+            render_hardstyle_rave_wave(
+                auto,
+                role,
+                profile,
+                coords,
+                dev_hash,
+                palette,
+                phase_t,
+                kick_env,
+                snare_env,
+                hat_env,
+                &mut rave_buf,
+            );
+            for (dst, src) in zones.iter_mut().zip(rave_buf.iter()) {
+                *dst = dst.lerp(*src, rave_mix);
+            }
+        }
+    }
+
+    if smooth_mix > 0.001 {
+        let mut smooth_buf = vec![Rgb::BLACK; count];
+        render_smooth_wave_bed(
+            auto,
+            false,
+            profile,
+            coords,
+            dev_hash,
+            palette,
+            phase_t,
+            kick_env,
+            hat_env,
+            &mut smooth_buf,
+        );
+        for (dst, src) in zones.iter_mut().zip(smooth_buf.iter()) {
+            *dst = dst.lerp(*src, smooth_mix);
+        }
     }
 }
 
@@ -2015,5 +2462,126 @@ mod tests {
         }
         assert_eq!(min_g, 0, "1-zone Laser spotlight must go dark when beam sweeps away");
         assert!(max_g > 150, "1-zone Laser spotlight must flash bright when beam passes");
+    }
+
+    #[test]
+    fn smooth_song_suppresses_strobes_and_softens_crazy_drop_effects_in_concert_mode() {
+        let now = Instant::now();
+        let dev = StageDevice::primary_default();
+
+        let mut auto = AutoAnalysisState::default();
+        auto.phase = MusicalPhase::Drop;
+        auto.sub_level = 0.6;
+        auto.total_level = 0.65;
+        auto.low_mid_level = 0.55;
+        auto.smoothness = 0.92;
+        auto.last_audio_at = Some(now);
+        // Set peak strobe in its OFF half (dt = 50ms at 12 Hz -> BLACK if strobe fires)
+        auto.last_peak_strobe_at = Some(now - Duration::from_millis(50));
+
+        let mut st = ConsoleState::new(vec![]);
+        st.auto_config.enabled = true;
+        st.auto_config.style = AutoStyle::Concert;
+        st.auto_config.strobe_on_drops = true;
+        st.auto_config.adaptive_smooth = true;
+
+        // 1. Strobe must NOT fire during a smooth ballad even in Concert style
+        let out_no_strobe = render_device_zones(&st, &dev, now, None, Some(&auto)).zones;
+        assert!(
+            out_no_strobe.iter().any(|p| p.r > 0 || p.g > 0 || p.b > 0),
+            "Smooth song in Concert mode must suppress strobe blackout frames"
+        );
+
+        // 2. Massive BUUM! flash is softened & tinted (not harsh 255/255/255 pure white) on smooth songs
+        auto.last_peak_strobe_at = None;
+        auto.last_boom_at = Some(now - Duration::from_millis(20));
+        let out_smooth_boom = render_device_zones(&st, &dev, now, None, Some(&auto)).zones;
+        assert!(
+            out_smooth_boom.iter().all(|&p| p != Rgb::WHITE),
+            "Smooth song must soften/tint boom flash instead of blasting pure 255 white"
+        );
+
+        // 3. Disabling adaptive_smooth restores full 100% white BUUM! blast
+        st.auto_config.adaptive_smooth = false;
+        let out_raw_boom = render_device_zones(&st, &dev, now, None, Some(&auto)).zones;
+        assert!(
+            out_raw_boom.iter().all(|&p| p == Rgb::WHITE),
+            "Disabling adaptive_smooth must restore full 100% white boom blast"
+        );
+    }
+
+    #[test]
+    fn concert_buildup_has_no_blackout_deadzone_across_entire_smoothness_range() {
+        let now = Instant::now();
+        let dev = StageDevice::primary_default();
+        let mut st = ConsoleState::new(vec![]);
+        st.auto_config.enabled = true;
+        st.auto_config.style = AutoStyle::Concert;
+        st.auto_config.adaptive_smooth = true;
+
+        for step in 0..=50 {
+            let mut auto = AutoAnalysisState::default();
+            auto.phase = MusicalPhase::Buildup;
+            auto.buildup_tension = 0.55;
+            auto.total_level = 0.50;
+            auto.low_mid_level = 0.40;
+            auto.sub_level = 0.25;
+            auto.smoothness = step as f32 / 50.0;
+            auto.last_audio_at = Some(now);
+
+            let out = render_device_zones(&st, &dev, now, None, Some(&auto)).zones;
+            assert!(
+                out.iter().any(|&p| p != Rgb::BLACK),
+                "Concert Buildup produced blackout dead-zone at smoothness={:.2}",
+                auto.smoothness
+            );
+        }
+    }
+
+    #[test]
+    fn hardstyle_rave_style_alternates_4beat_choreography_and_blinder_downbeats() {
+        let now = Instant::now();
+        let dev = StageDevice::primary_default(); // 10-zone strip
+        let mut st = ConsoleState::new(vec![]);
+        st.auto_config.enabled = true;
+        st.auto_config.style = AutoStyle::Rave;
+
+        let mut auto = AutoAnalysisState::default();
+        auto.phase = MusicalPhase::Drop;
+        auto.sub_level = 0.85;
+        auto.total_level = 0.85;
+        auto.rave_intensity = 0.95;
+        auto.last_kick_at = Some(now - Duration::from_millis(15));
+        auto.last_audio_at = Some(now);
+
+        // Beat 1 (Left slam) vs Beat 3 (Right slam) should hit opposite sides of the stage!
+        auto.kick_count = 1;
+        let beat1 = render_device_zones(&st, &dev, now, None, Some(&auto)).zones;
+        auto.kick_count = 3;
+        let beat3 = render_device_zones(&st, &dev, now, None, Some(&auto)).zones;
+
+        let sum = |slice: &[Rgb]| -> u32 {
+            slice.iter().map(|p| p.r as u32 + p.g as u32 + p.b as u32).sum()
+        };
+        assert!(
+            sum(&beat1[0..5]) > sum(&beat1[5..10]),
+            "Hardstyle Beat 1 should slam the left half brighter than right"
+        );
+        assert!(
+            sum(&beat3[5..10]) > sum(&beat3[0..5]),
+            "Hardstyle Beat 3 should slam the right half brighter than left"
+        );
+
+        // Blinder (`only_big_moments`) should fire a strong white bar-downbeat punch on Beat 0 in Overdrive!
+        let mut blinder = StageDevice::primary_default();
+        blinder.role = DeviceRole::Blinder;
+        blinder.role_profile = Some(RoleProfile::for_role(DeviceRole::Blinder));
+        auto.kick_count = 4;
+        let blinder_out = render_device_zones(&st, &blinder, now, None, Some(&auto)).zones;
+        assert!(
+            blinder_out[0].r > 150 && blinder_out[0].g > 150 && blinder_out[0].b > 150,
+            "Blinder should punch bright white on Hardstyle bar downbeat (got {:?})",
+            blinder_out[0]
+        );
     }
 }
