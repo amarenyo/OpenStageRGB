@@ -18,6 +18,8 @@ pub enum MediaPlaybackStatus {
 pub struct MediaSessionSnapshot {
     pub title: String,
     pub artist: String,
+    #[serde(default)]
+    pub album: String,
     pub source_app: String,
     pub status: MediaPlaybackStatus,
     pub position_ms: u64,
@@ -32,6 +34,7 @@ pub struct GsmtcClock {
     pub last_raw_pos_ms: u64,
     pub last_track_key: String,
     pub has_session: bool,
+    pub thumbnail_bytes: Option<Arc<Vec<u8>>>,
 }
 
 impl GsmtcClock {
@@ -43,6 +46,7 @@ impl GsmtcClock {
             last_raw_pos_ms: 0,
             last_track_key: String::new(),
             has_session: false,
+            thumbnail_bytes: None,
         }
     }
 
@@ -234,14 +238,22 @@ fn watcher_loop<F>(
                         })
                         .unwrap_or(MediaPlaybackStatus::Stopped);
 
-                    let (title, artist) = session
+                    let media_props = session
                         .TryGetMediaPropertiesAsync()
                         .ok()
-                        .and_then(|op| op.get().ok())
+                        .and_then(|op| op.get().ok());
+
+                    let (title, artist, album) = media_props
+                        .as_ref()
                         .map(|props| {
                             let t = props.Title().map(|s| s.to_string()).unwrap_or_default();
                             let a = props.Artist().map(|s| s.to_string()).unwrap_or_default();
-                            (t.trim().to_string(), a.trim().to_string())
+                            let al = props.AlbumTitle().map(|s| s.to_string()).unwrap_or_default();
+                            (
+                                t.trim().to_string(),
+                                a.trim().to_string(),
+                                al.trim().to_string(),
+                            )
                         })
                         .unwrap_or_default();
 
@@ -266,6 +278,25 @@ fn watcher_loop<F>(
 
                     let now = Instant::now();
                     let track_key = format!("{}|{}", artist.to_lowercase(), title.to_lowercase());
+                    let is_new_track = {
+                        let c = clock.lock().unwrap_or_else(|e| e.into_inner());
+                        c.last_track_key != track_key
+                    };
+
+                    let fetched_thumb: Option<Option<Arc<Vec<u8>>>> = if is_new_track {
+                        if title.is_empty() {
+                            Some(None)
+                        } else {
+                            Some(
+                                media_props
+                                    .as_ref()
+                                    .and_then(read_smtc_thumbnail_bytes)
+                                    .map(Arc::new),
+                            )
+                        }
+                    } else {
+                        None
+                    };
 
                     let mut c = clock.lock().unwrap_or_else(|e| e.into_inner());
                     let track_changed = c.last_track_key != track_key;
@@ -275,9 +306,13 @@ fn watcher_loop<F>(
                     // Update metadata/status/duration first so current_position_ms uses fresh bounds
                     c.snapshot.title = title.clone();
                     c.snapshot.artist = artist.clone();
+                    c.snapshot.album = album;
                     c.snapshot.source_app = source_app;
                     c.snapshot.status = status.clone();
                     c.snapshot.duration_ms = duration_ms;
+                    if let Some(new_thumb) = fetched_thumb {
+                        c.thumbnail_bytes = new_thumb;
+                    }
 
                     let mut computed_pos = raw_pos_ms;
                     let mut used_filetime_age = false;
@@ -331,6 +366,30 @@ fn watcher_loop<F>(
 
         wait_interruptible(&stop_signal, Duration::from_millis(220));
     }
+}
+
+#[cfg(windows)]
+fn read_smtc_thumbnail_bytes(
+    props: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties,
+) -> Option<Vec<u8>> {
+    use windows::Storage::Streams::DataReader;
+    const MAX_THUMB_BYTES: usize = 4 * 1024 * 1024;
+
+    let thumb_ref = props.Thumbnail().ok()?;
+    let stream = thumb_ref.OpenReadAsync().ok()?.get().ok()?;
+    let raw_size = stream.Size().ok()? as usize;
+    if raw_size == 0 || raw_size > MAX_THUMB_BYTES {
+        return None;
+    }
+    let input = stream.GetInputStreamAt(0).ok()?;
+    let reader = DataReader::CreateDataReader(&input).ok()?;
+    let loaded = reader.LoadAsync(raw_size as u32).ok()?.get().ok()? as usize;
+    if loaded == 0 || loaded > MAX_THUMB_BYTES {
+        return None;
+    }
+    let mut buf = vec![0u8; loaded];
+    reader.ReadBytes(&mut buf).ok()?;
+    Some(buf)
 }
 
 #[cfg(not(windows))]

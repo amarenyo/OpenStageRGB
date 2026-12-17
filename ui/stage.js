@@ -25,11 +25,58 @@ class StageCanvas {
     }
 
     canvas.addEventListener("pointerdown", (e) => this._onPointerDown(e));
+    canvas.addEventListener("keydown", (e) => this._onKeyDown(e));
     window.addEventListener("pointermove", (e) => this._onPointerMove(e));
     window.addEventListener("pointerup", (e) => this._onPointerUp(e));
     window.addEventListener("pointercancel", (e) => this._onPointerCancel(e));
 
     this.resize();
+  }
+
+  _readTheme() {
+    const cs = getComputedStyle(document.documentElement);
+    const tok = (name, fallback) => cs.getPropertyValue(name).trim() || fallback;
+    return {
+      well: tok("--surface-well", "#090b0e"),
+      panel: tok("--surface-panel", "#15181e"),
+      borderSubtle: tok("--border-subtle", "#2f3746"),
+      borderStrong: tok("--border-strong", "#6f7d96"),
+      textBright: tok("--text-bright", "#ffffff"),
+      textPrimary: tok("--text-primary", "#eef1f6"),
+      textMuted: tok("--text-muted", "#a7b1c2"),
+      accentSecondary: tok("--accent-secondary", "#38d9f5"),
+      accentSecondaryBorder: tok("--accent-secondary-border", "rgba(56, 217, 245, 0.50)"),
+      danger: tok("--status-danger", "#ff6b7d"),
+      borderWhite: tok("--border-white-subtle", "rgba(255, 255, 255, 0.24)"),
+      fontSans: tok("--font-sans", "'Segoe UI', sans-serif"),
+      fontMono: tok("--font-mono", "monospace"),
+    };
+  }
+
+  _onKeyDown(e) {
+    if (!this.selectedId || !["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)) {
+      return;
+    }
+    const dev = this.devices.find((d) => d.id === this.selectedId);
+    if (!dev) return;
+    e.preventDefault();
+    const step = e.shiftKey ? 0.01 : 0.05;
+    let dx = 0;
+    let dy = 0;
+    if (e.key === "ArrowLeft") dx = -step;
+    if (e.key === "ArrowRight") dx = step;
+    if (e.key === "ArrowUp") dy = step;
+    if (e.key === "ArrowDown") dy = -step;
+
+    const isPoint = (dev.zoneCount || 1) <= 1;
+    const minX = isPoint ? 0 : this._effectiveSpan(dev) * 0.5;
+    const maxX = isPoint ? 1 : 1 - minX;
+    const nextX = Math.max(minX, Math.min(maxX, (dev.x ?? 0.5) + dx));
+    const nextY = Math.max(0, Math.min(1, (dev.y ?? 0.5) + dy));
+    dev.x = Math.round(nextX * 100) / 100;
+    dev.y = Math.round(nextY * 100) / 100;
+    this.draw();
+    this.callbacks.onMoveCommit?.(dev);
   }
 
   resize() {
@@ -242,14 +289,15 @@ class StageCanvas {
     const ch = this.cssHeight || 0;
     if (cw <= 0 || ch <= 0) return;
     const { x0, y0, w, h } = this._stageRect();
+    const t = this._readTheme();
 
     ctx.clearRect(0, 0, cw, ch);
 
-    ctx.fillStyle = "#060912";
+    ctx.fillStyle = t.well;
     ctx.fillRect(0, 0, cw, ch);
 
     // Subtle grid lines
-    ctx.strokeStyle = "rgba(40, 56, 94, 0.35)";
+    ctx.strokeStyle = t.borderSubtle;
     ctx.lineWidth = 1;
     for (let i = 0; i <= 4; i++) {
       const gx = x0 + (w * i) / 4;
@@ -267,7 +315,7 @@ class StageCanvas {
     }
 
     // Center axis (Drop / Sweep origin)
-    ctx.strokeStyle = "rgba(0, 212, 255, 0.22)";
+    ctx.strokeStyle = t.accentSecondaryBorder;
     ctx.setLineDash([4, 4]);
     ctx.beginPath();
     ctx.moveTo(x0 + w / 2, y0);
@@ -275,13 +323,13 @@ class StageCanvas {
     ctx.stroke();
     ctx.setLineDash([]);
 
-    ctx.strokeStyle = "#1d2a47";
+    ctx.strokeStyle = t.borderStrong;
     ctx.lineWidth = 1.5;
     ctx.strokeRect(x0, y0, w, h);
 
     // Orientation labels
-    ctx.fillStyle = "#5c6d92";
-    ctx.font = "600 10px 'Segoe UI', sans-serif";
+    ctx.fillStyle = t.textMuted;
+    ctx.font = `600 10px ${t.fontSans}`;
     ctx.textAlign = "center";
     ctx.fillText("HINTEN / WAND / DECKE", x0 + w / 2, 15);
     ctx.fillText("VORNE / SCHREIBTISCH / PC", x0 + w / 2, ch - 8);
@@ -299,7 +347,7 @@ class StageCanvas {
       const { px, py } = this._toPixel(dev.x ?? 0.5, dev.y ?? 0.5);
 
       ctx.save();
-      ctx.globalAlpha = dev.enabled ? 1.0 : 0.35;
+      ctx.globalAlpha = dev.enabled ? 1.0 : 0.4;
 
       let labelCenterX = px;
 
@@ -319,7 +367,7 @@ class StageCanvas {
         ctx.beginPath();
         ctx.arc(px, py, 11, 0, Math.PI * 2);
         ctx.fill();
-        ctx.strokeStyle = isSelected ? "#00d4ff" : tel?.lastError ? "#ff3b5c" : "#ffffff";
+        ctx.strokeStyle = isSelected ? t.accentSecondary : tel?.lastError ? t.danger : t.textBright;
         ctx.lineWidth = isSelected ? 2.5 : 1.3;
         ctx.stroke();
       } else {
@@ -329,38 +377,28 @@ class StageCanvas {
         const barH = 14;
         const topY = py - barH / 2;
 
-        ctx.fillStyle = "#0a1020";
+        ctx.fillStyle = t.panel;
         ctx.fillRect(leftX - 2, topY - 2, barW + 4, barH + 4);
 
         const segCount = Math.max(1, zones.length || Math.min(dev.zoneCount || 10, 20));
         const segW = barW / segCount;
         for (let s = 0; s < segCount; s++) {
           const srcIdx = dev.reversed ? segCount - 1 - s : s;
-          const [r, g, b] = zones[srcIdx] || [35, 55, 95];
+          const [r, g, b] = zones[srcIdx] || [45, 58, 78];
           ctx.fillStyle = `rgb(${r},${g},${b})`;
           ctx.fillRect(leftX + s * segW + 0.5, topY, Math.max(1, segW - 1), barH);
         }
 
-        if (zones.length > 0) {
-          const mid = zones[Math.floor(zones.length / 2)];
-          const peak = Math.max(mid[0], mid[1], mid[2]);
-          if (peak > 25) {
-            ctx.shadowColor = `rgba(${mid[0]},${mid[1]},${mid[2]},0.65)`;
-            ctx.shadowBlur = 14;
-          }
-        }
-
         ctx.strokeStyle = isSelected
-          ? "#00d4ff"
+          ? t.accentSecondary
           : tel?.lastError
-          ? "#ff3b5c"
-          : "rgba(255,255,255,0.28)";
+          ? t.danger
+          : t.borderWhite;
         ctx.lineWidth = isSelected ? 2.2 : 1;
         ctx.strokeRect(leftX - 2, topY - 2, barW + 4, barH + 4);
-        ctx.shadowBlur = 0;
 
-        ctx.fillStyle = "#8aa0cc";
-        ctx.font = "700 9px monospace";
+        ctx.fillStyle = t.textMuted;
+        ctx.font = `700 9px ${t.fontMono}`;
         ctx.textAlign = "center";
         ctx.fillText(dev.reversed ? "◄" : "►", centerX, topY - 5);
       }
@@ -378,20 +416,20 @@ class StageCanvas {
       };
       const roleShort = roleLabels[dev.role] || (dev.role || "main").toUpperCase();
       const label = `${dev.name} [${roleShort}]`;
-      ctx.font = isSelected ? "700 10px 'Segoe UI', sans-serif" : "600 10px 'Segoe UI', sans-serif";
+      ctx.font = isSelected ? `700 10px ${t.fontSans}` : `600 10px ${t.fontSans}`;
       const halfTextW = ctx.measureText(label).width * 0.5;
       const clampedLabelX = Math.max(x0 + halfTextW + 4, Math.min(x0 + w - halfTextW - 4, labelCenterX));
       ctx.textAlign = "center";
-      ctx.fillStyle = isSelected ? "#ffffff" : "#b8c7e6";
+      ctx.fillStyle = isSelected ? t.textBright : t.textPrimary;
       ctx.fillText(label, clampedLabelX, py + (isPoint ? 24 : 21));
 
       if (tel?.lastError) {
-        ctx.fillStyle = "#ff6b85";
-        ctx.font = "600 9px 'Segoe UI', sans-serif";
+        ctx.fillStyle = t.danger;
+        ctx.font = `600 9px ${t.fontSans}`;
         ctx.fillText("OFFLINE / FEHLER", clampedLabelX, py + (isPoint ? 35 : 32));
       } else if (dev.delayMs > 0) {
-        ctx.fillStyle = "#6c84b5";
-        ctx.font = "600 9px monospace";
+        ctx.fillStyle = t.textMuted;
+        ctx.font = `600 9px ${t.fontMono}`;
         ctx.fillText(`+${dev.delayMs}ms sync`, clampedLabelX, py + (isPoint ? 35 : 32));
       }
 

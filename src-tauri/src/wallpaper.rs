@@ -1,6 +1,8 @@
+use crate::artwork::DecodedArtwork;
 use crate::auto_mode::{smooth_calm_factor, MusicalPhase};
 use crate::state::{Palette, Rgb, PALETTES};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::f32::consts::TAU;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,6 +19,92 @@ pub enum WallpaperStyle {
     NeonHorizon,
     AuroraRibbon,
     SpectrumBeams,
+    AlbumShowcase,
+    AlbumVinyl,
+    AlbumPrism,
+    AlbumBackdrop,
+}
+
+impl WallpaperStyle {
+    pub fn is_album_style(self) -> bool {
+        matches!(
+            self,
+            Self::AlbumShowcase | Self::AlbumVinyl | Self::AlbumPrism | Self::AlbumBackdrop
+        )
+    }
+
+    pub fn shader_id(self) -> u32 {
+        match self {
+            Self::ConcertStage => 0,
+            Self::NeonHorizon => 1,
+            Self::AuroraRibbon => 2,
+            Self::SpectrumBeams => 3,
+            Self::AlbumShowcase => 4,
+            Self::AlbumVinyl => 5,
+            Self::AlbumPrism => 6,
+            Self::AlbumBackdrop => 7,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WallpaperQuality {
+    #[default]
+    Auto,
+    Native,
+    Balanced,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MonitorPlacement {
+    pub enabled: bool,
+    pub show_album_art: bool,
+    pub diagonal_inches: f32,
+    pub phys_x_cm: f32,
+    pub phys_y_cm: f32,
+    pub custom_position: bool,
+    pub custom_size: bool,
+}
+
+impl Default for MonitorPlacement {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            show_album_art: true,
+            diagonal_inches: 0.0,
+            phys_x_cm: 0.0,
+            phys_y_cm: 0.0,
+            custom_position: false,
+            custom_size: false,
+        }
+    }
+}
+
+impl MonitorPlacement {
+    pub fn sanitized(mut self) -> Self {
+        self.diagonal_inches = if self.diagonal_inches.is_finite() {
+            if self.diagonal_inches <= 0.0 {
+                0.0
+            } else {
+                self.diagonal_inches.clamp(5.0, 120.0)
+            }
+        } else {
+            0.0
+        };
+        self.phys_x_cm = if self.phys_x_cm.is_finite() {
+            self.phys_x_cm.clamp(-800.0, 800.0)
+        } else {
+            0.0
+        };
+        self.phys_y_cm = if self.phys_y_cm.is_finite() {
+            self.phys_y_cm.clamp(-500.0, 500.0)
+        } else {
+            0.0
+        };
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -30,6 +118,15 @@ pub struct WallpaperConfig {
     pub pause_on_fullscreen: bool,
     pub span_all_monitors: bool,
     pub oled_safe: bool,
+    pub quality: WallpaperQuality,
+    pub use_physical_layout: bool,
+    pub monitor_layouts: HashMap<String, MonitorPlacement>,
+    pub album_art_size: f32,
+    pub album_blur_intensity: f32,
+    pub album_beat_react: f32,
+    pub album_use_cover_colors: bool,
+    pub album_fallback_style: WallpaperStyle,
+    pub album_spin_speed: f32,
 }
 
 impl Default for WallpaperConfig {
@@ -43,6 +140,15 @@ impl Default for WallpaperConfig {
             pause_on_fullscreen: true,
             span_all_monitors: true,
             oled_safe: true,
+            quality: WallpaperQuality::Auto,
+            use_physical_layout: true,
+            monitor_layouts: HashMap::new(),
+            album_art_size: 0.42,
+            album_blur_intensity: 0.68,
+            album_beat_react: 0.75,
+            album_use_cover_colors: true,
+            album_fallback_style: WallpaperStyle::ConcertStage,
+            album_spin_speed: 0.35,
         }
     }
 }
@@ -55,6 +161,36 @@ impl WallpaperConfig {
             0.60
         };
         self.fps = self.fps.clamp(15, 60);
+        self.album_art_size = if self.album_art_size.is_finite() {
+            self.album_art_size.clamp(0.20, 0.72)
+        } else {
+            0.42
+        };
+        self.album_blur_intensity = if self.album_blur_intensity.is_finite() {
+            self.album_blur_intensity.clamp(0.0, 1.0)
+        } else {
+            0.68
+        };
+        self.album_beat_react = if self.album_beat_react.is_finite() {
+            self.album_beat_react.clamp(0.0, 1.5)
+        } else {
+            0.75
+        };
+        self.album_spin_speed = if self.album_spin_speed.is_finite() {
+            self.album_spin_speed.clamp(0.0, 1.5)
+        } else {
+            0.35
+        };
+        if self.album_fallback_style.is_album_style() {
+            self.album_fallback_style = WallpaperStyle::ConcertStage;
+        }
+        let cleaned_layouts = self
+            .monitor_layouts
+            .into_iter()
+            .filter(|(k, _)| !k.trim().is_empty())
+            .map(|(k, v)| (k, v.sanitized()))
+            .collect();
+        self.monitor_layouts = cleaned_layouts;
         self
     }
 }
@@ -140,18 +276,63 @@ pub fn is_frame_oled_silent(frame: &WallpaperFrame) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct MonitorInfo {
     pub name: String,
+    pub friendly_name: String,
     pub x: i32,
     pub y: i32,
     pub width: i32,
     pub height: i32,
     pub is_primary: bool,
+    pub enabled: bool,
+    pub show_album_art: bool,
+    pub edid_width_cm: f32,
+    pub edid_height_cm: f32,
+    pub edid_diagonal_inches: f32,
+    pub diagonal_inches: f32,
+    pub phys_width_cm: f32,
+    pub phys_height_cm: f32,
+    pub phys_x_cm: f32,
+    pub phys_y_cm: f32,
     /// Horizontal start on the continuous 0.0..1.0 multi-monitor stage (no mirroring!).
     pub u_start: f32,
     /// Horizontal end on the continuous 0.0..1.0 multi-monitor stage (no mirroring!).
     pub u_end: f32,
+    pub stage_u0: f32,
+    pub stage_u1: f32,
+    pub stage_v0: f32,
+    pub stage_v1: f32,
+}
+
+impl Default for MonitorInfo {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            friendly_name: String::new(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            is_primary: false,
+            enabled: true,
+            show_album_art: true,
+            edid_width_cm: 0.0,
+            edid_height_cm: 0.0,
+            edid_diagonal_inches: 0.0,
+            diagonal_inches: 24.0,
+            phys_width_cm: 53.13,
+            phys_height_cm: 29.89,
+            phys_x_cm: 0.0,
+            phys_y_cm: 0.0,
+            u_start: 0.0,
+            u_end: 1.0,
+            stage_u0: 0.0,
+            stage_u1: 1.0,
+            stage_v0: 0.0,
+            stage_v1: 1.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -331,49 +512,234 @@ pub fn compute_buffer_dims(virt_w: i32, virt_h: i32) -> (usize, usize) {
     (bw.clamp(160, 500), bh.clamp(72, 210))
 }
 
-/// Assigns each monitor its exact horizontal `0.0..=1.0` slice of the spanning multi-monitor stage
-/// so effects flow continuously across displays without mirroring.
-pub fn compute_monitor_stage_slices(
+/// Derives physical monitor width and height in cm from diagonal size (inches) and pixel aspect.
+pub fn physical_dims_from_diagonal(diag_inches: f32, px_w: i32, px_h: i32) -> (f32, f32) {
+    let diag = if diag_inches.is_finite() && diag_inches > 0.0 {
+        diag_inches.clamp(5.0, 120.0)
+    } else {
+        24.0
+    };
+    let diag_cm = diag * 2.54;
+    let w = px_w.max(1) as f32;
+    let h = px_h.max(1) as f32;
+    let aspect = (w / h).clamp(0.3, 6.0);
+    let phys_h = diag_cm / (aspect * aspect + 1.0).sqrt();
+    let phys_w = phys_h * aspect;
+    ((phys_w * 100.0).round() / 100.0, (phys_h * 100.0).round() / 100.0)
+}
+
+/// Resolves enabled monitors, physical dimensions (custom > EDID > 24" fallback), physical desk
+/// coordinates (with automatic mixed-DPI adjacency alignment when `custom_position` is false),
+/// pixel virtual bounding box (over ENABLED monitors only), and 0..1 stage coordinates.
+pub fn resolve_monitor_layouts(
     monitors: &mut [MonitorInfo],
-    span_all: bool,
+    cfg: &WallpaperConfig,
 ) -> (i32, i32, i32, i32) {
     if monitors.is_empty() {
         return (0, 0, 1920, 1080);
     }
-    if !span_all {
-        let primary_idx = monitors.iter().position(|m| m.is_primary).unwrap_or(0);
-        for (i, m) in monitors.iter_mut().enumerate() {
-            if i == primary_idx {
-                m.u_start = 0.0;
-                m.u_end = 1.0;
-            } else {
-                m.u_start = 0.0;
-                m.u_end = 0.0;
-            }
-        }
-        let p = &monitors[primary_idx];
-        return (p.x, p.y, p.width.max(1), p.height.max(1));
+
+    let primary_idx = monitors.iter().position(|m| m.is_primary).unwrap_or(0);
+
+    // 1. Apply enablement, album-art opt-in, and physical dimensions (in cm)
+    for (i, m) in monitors.iter_mut().enumerate() {
+        let placement = cfg.monitor_layouts.get(&m.name);
+        m.enabled = if !cfg.span_all_monitors {
+            i == primary_idx
+        } else {
+            placement.map(|p| p.enabled).unwrap_or(true)
+        };
+        m.show_album_art = placement.map(|p| p.show_album_art).unwrap_or(true);
+
+        let (pw, ph, diag) = if let Some(p) = placement.filter(|p| p.custom_size && p.diagonal_inches >= 5.0) {
+            let d = p.diagonal_inches.clamp(5.0, 120.0);
+            let (w_cm, h_cm) = physical_dims_from_diagonal(d, m.width, m.height);
+            (w_cm, h_cm, d)
+        } else if m.edid_width_cm > 1.0 && m.edid_height_cm > 1.0 {
+            let d = m.edid_width_cm.hypot(m.edid_height_cm) / 2.54;
+            (m.edid_width_cm, m.edid_height_cm, d)
+        } else {
+            let (w_cm, h_cm) = physical_dims_from_diagonal(24.0, m.width, m.height);
+            (w_cm, h_cm, 24.0)
+        };
+        m.phys_width_cm = pw;
+        m.phys_height_cm = ph;
+        m.diagonal_inches = (diag * 10.0).round() / 10.0;
     }
 
-    let min_x = monitors.iter().map(|m| m.x).min().unwrap_or(0);
-    let min_y = monitors.iter().map(|m| m.y).min().unwrap_or(0);
-    let max_x = monitors.iter().map(|m| m.x + m.width).max().unwrap_or(1920);
-    let max_y = monitors.iter().map(|m| m.y + m.height).max().unwrap_or(1080);
+    // Never allow zero enabled monitors while displays exist
+    if !monitors.iter().any(|m| m.enabled) {
+        monitors[primary_idx].enabled = true;
+    }
+
+    // 2. Compute default physical placement in cm (left-to-right adjacency aware for mixed DPI),
+    // then override any monitor whose placement specifies `custom_position`.
+    let mut order: Vec<usize> = (0..monitors.len()).collect();
+    order.sort_by_key(|&i| (monitors[i].x, monitors[i].y));
+
+    let ref_idx = primary_idx;
+    let ref_scale = monitors[ref_idx].phys_width_cm / monitors[ref_idx].width.max(1) as f32;
+    let mut default_pos: Vec<(f32, f32)> = vec![(0.0, 0.0); monitors.len()];
+    if let Some(&first) = order.first() {
+        default_pos[first] = (0.0, 0.0);
+        for w_pair in order.windows(2) {
+            let a_i = w_pair[0];
+            let b_i = w_pair[1];
+            let (ax_cm, ay_cm) = default_pos[a_i];
+            let a = &monitors[a_i];
+            let b = &monitors[b_i];
+
+            let px_gap_x = b.x - (a.x + a.width);
+            let bx_cm = if px_gap_x.abs() <= 4 {
+                // Directly adjacent in Windows display arrangement -> flush physically!
+                ax_cm + a.phys_width_cm
+            } else if px_gap_x < 0 && b.x == a.x {
+                // Vertically stacked displays share X origin
+                ax_cm
+            } else {
+                ax_cm + a.phys_width_cm + px_gap_x as f32 * ref_scale
+            };
+
+            let px_gap_top = b.y - a.y;
+            let px_gap_bot = (b.y + b.height) - (a.y + a.height);
+            let by_cm = if px_gap_top.abs() <= 4 {
+                ay_cm
+            } else if px_gap_bot.abs() <= 4 {
+                ay_cm + (a.phys_height_cm - b.phys_height_cm)
+            } else {
+                // Vertically stacked or offset: preserve center offset scaled by average cm/px
+                let b_scale = b.phys_height_cm / b.height.max(1) as f32;
+                let a_scale = a.phys_height_cm / a.height.max(1) as f32;
+                let mid_px_delta =
+                    (b.y as f32 + b.height as f32 * 0.5) - (a.y as f32 + a.height as f32 * 0.5);
+                let a_mid_cm = ay_cm + a.phys_height_cm * 0.5;
+                a_mid_cm + mid_px_delta * ((a_scale + b_scale) * 0.5) - b.phys_height_cm * 0.5
+            };
+            default_pos[b_i] = (bx_cm, by_cm);
+        }
+    }
+
+    for (i, m) in monitors.iter_mut().enumerate() {
+        if let Some(p) = cfg.monitor_layouts.get(&m.name).filter(|p| p.custom_position) {
+            m.phys_x_cm = (p.phys_x_cm * 100.0).round() / 100.0;
+            m.phys_y_cm = (p.phys_y_cm * 100.0).round() / 100.0;
+        } else {
+            m.phys_x_cm = (default_pos[i].0 * 100.0).round() / 100.0;
+            m.phys_y_cm = (default_pos[i].1 * 100.0).round() / 100.0;
+        }
+    }
+
+    // 3. Virtual pixel bounding box over ENABLED monitors only
+    let enabled_slice: Vec<&MonitorInfo> = monitors.iter().filter(|m| m.enabled).collect();
+    let min_x = enabled_slice.iter().map(|m| m.x).min().unwrap_or(0);
+    let min_y = enabled_slice.iter().map(|m| m.y).min().unwrap_or(0);
+    let max_x = enabled_slice.iter().map(|m| m.x + m.width).max().unwrap_or(1920);
+    let max_y = enabled_slice.iter().map(|m| m.y + m.height).max().unwrap_or(1080);
     let total_w = (max_x - min_x).max(1);
     let total_h = (max_y - min_y).max(1);
 
+    // 4. Physical bounding box over ENABLED monitors (in cm)
+    let min_px_cm = enabled_slice
+        .iter()
+        .map(|m| m.phys_x_cm)
+        .fold(f32::INFINITY, f32::min);
+    let max_px_cm = enabled_slice
+        .iter()
+        .map(|m| m.phys_x_cm + m.phys_width_cm)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let min_py_cm = enabled_slice
+        .iter()
+        .map(|m| m.phys_y_cm)
+        .fold(f32::INFINITY, f32::min);
+    let max_py_cm = enabled_slice
+        .iter()
+        .map(|m| m.phys_y_cm + m.phys_height_cm)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let phys_span_w = (max_px_cm - min_px_cm).max(1.0);
+    let phys_span_h = (max_py_cm - min_py_cm).max(1.0);
+
     for m in monitors.iter_mut() {
-        m.u_start = (((m.x - min_x) as f32 / total_w as f32) * 100.0).round() / 100.0;
-        m.u_end = (((m.x + m.width - min_x) as f32 / total_w as f32) * 100.0).round() / 100.0;
+        if !m.enabled {
+            m.u_start = 0.0;
+            m.u_end = 0.0;
+            m.stage_u0 = 0.0;
+            m.stage_u1 = 0.0;
+            m.stage_v0 = 0.0;
+            m.stage_v1 = 0.0;
+            continue;
+        }
+        if cfg.use_physical_layout {
+            m.stage_u0 = (((m.phys_x_cm - min_px_cm) / phys_span_w) * 1000.0).round() / 1000.0;
+            m.stage_u1 =
+                (((m.phys_x_cm + m.phys_width_cm - min_px_cm) / phys_span_w) * 1000.0).round()
+                    / 1000.0;
+            m.stage_v0 = (((m.phys_y_cm - min_py_cm) / phys_span_h) * 1000.0).round() / 1000.0;
+            m.stage_v1 =
+                (((m.phys_y_cm + m.phys_height_cm - min_py_cm) / phys_span_h) * 1000.0).round()
+                    / 1000.0;
+        } else {
+            m.stage_u0 = (((m.x - min_x) as f32 / total_w as f32) * 1000.0).round() / 1000.0;
+            m.stage_u1 =
+                (((m.x + m.width - min_x) as f32 / total_w as f32) * 1000.0).round() / 1000.0;
+            m.stage_v0 = (((m.y - min_y) as f32 / total_h as f32) * 1000.0).round() / 1000.0;
+            m.stage_v1 =
+                (((m.y + m.height - min_y) as f32 / total_h as f32) * 1000.0).round() / 1000.0;
+        }
+        m.u_start = m.stage_u0;
+        m.u_end = m.stage_u1;
     }
+
     (min_x, min_y, total_w, total_h)
 }
 
+/// Assigns each monitor its exact horizontal `0.0..=1.0` slice of the spanning multi-monitor stage
+/// so effects flow continuously across displays without mirroring.
+#[allow(dead_code)]
+pub fn compute_monitor_stage_slices(
+    monitors: &mut [MonitorInfo],
+    span_all: bool,
+) -> (i32, i32, i32, i32) {
+    let mut cfg = WallpaperConfig::default();
+    cfg.span_all_monitors = span_all;
+    cfg.use_physical_layout = false;
+    resolve_monitor_layouts(monitors, &cfg)
+}
+
+/// Arranges monitors physically left-to-right flush against neighbors (0 cm bezel gap) and
+/// vertically centered on `y = 0`, preserving `enabled`, `show_album_art`, and custom diagonal sizes.
+pub fn auto_arrange_monitors_layout(
+    monitors: &[MonitorInfo],
+    existing: &HashMap<String, MonitorPlacement>,
+) -> HashMap<String, MonitorPlacement> {
+    let mut sorted: Vec<&MonitorInfo> = monitors.iter().collect();
+    sorted.sort_by_key(|m| (m.x, m.y));
+
+    let mut out = existing.clone();
+    let mut cursor_x = 0.0f32;
+    for m in sorted {
+        let mut p = existing.get(&m.name).cloned().unwrap_or_default();
+        let (pw, ph) = if p.custom_size && p.diagonal_inches >= 5.0 {
+            physical_dims_from_diagonal(p.diagonal_inches, m.width, m.height)
+        } else if m.edid_width_cm > 1.0 && m.edid_height_cm > 1.0 {
+            (m.edid_width_cm, m.edid_height_cm)
+        } else {
+            physical_dims_from_diagonal(24.0, m.width, m.height)
+        };
+        p.phys_x_cm = (cursor_x * 10.0).round() / 10.0;
+        p.phys_y_cm = ((-ph * 0.5) * 10.0).round() / 10.0;
+        p.custom_position = true;
+        out.insert(m.name.clone(), p);
+        cursor_x += pw;
+    }
+    out
+}
+
 #[cfg(windows)]
-fn monitors_geometry_sig(monitors: &[MonitorInfo]) -> Vec<(i32, i32, i32, i32, bool)> {
+fn monitors_enabled_px_sig(monitors: &[MonitorInfo]) -> Vec<(String, i32, i32, i32, i32, bool)> {
     monitors
         .iter()
-        .map(|m| (m.x, m.y, m.width, m.height, m.is_primary))
+        .filter(|m| m.enabled)
+        .map(|m| (m.name.clone(), m.x, m.y, m.width, m.height, m.is_primary))
         .collect()
 }
 
@@ -546,9 +912,15 @@ pub fn render_wallpaper_buffer(
         0.0
     };
 
+    let cpu_style = if cfg.style.is_album_style() {
+        cfg.album_fallback_style
+    } else {
+        cfg.style
+    };
+
     // Precompute SpectrumBeams column heights once per frame (reusing scratch buffer)
     scratch.col_heights.clear();
-    if cfg.style == WallpaperStyle::SpectrumBeams {
+    if cpu_style == WallpaperStyle::SpectrumBeams {
         let num_cols = 40.0f32;
         for x in 0..bw {
             let u = x as f32 * inv_w;
@@ -585,7 +957,7 @@ pub fn render_wallpaper_buffer(
             let v = ((v_global - v_top) / (v_bot - v_top).max(0.01)).clamp(0.0, 1.0);
             let st = scratch.strip_rgb[x];
 
-            let mut col = match cfg.style {
+            let mut col = match cpu_style {
                 WallpaperStyle::ConcertStage => {
                     let mut c = if oled.oled_safe {
                         // True OLED #000000 background: only gently undulating floor haze glows
@@ -759,7 +1131,11 @@ pub fn render_wallpaper_buffer(
                     c
                 }
 
-                WallpaperStyle::SpectrumBeams => {
+                WallpaperStyle::SpectrumBeams
+                | WallpaperStyle::AlbumShowcase
+                | WallpaperStyle::AlbumVinyl
+                | WallpaperStyle::AlbumPrism
+                | WallpaperStyle::AlbumBackdrop => {
                     let (bar_h, in_bar) = scratch.col_heights[x];
                     let from_bottom = 1.0 - v;
                     let mut c = if oled.oled_safe {
@@ -880,14 +1256,17 @@ pub struct WallpaperManager {
 }
 
 impl WallpaperManager {
-    pub fn start(initial_config: WallpaperConfig) -> Self {
+    pub fn start(
+        initial_config: WallpaperConfig,
+        artwork: Arc<crate::artwork::ArtworkManager>,
+    ) -> Self {
         let cfg = initial_config.sanitized();
         let config = Arc::new(Mutex::new(cfg.clone()));
         let cfg_seq = Arc::new(AtomicU64::new(1));
         let status = Arc::new(Mutex::new(WallpaperStatus {
             enabled: cfg.enabled,
             backend_mode: "Inaktiv".to_string(),
-            monitors: enumerate_monitors_snapshot(cfg.span_all_monitors),
+            monitors: enumerate_monitors_with_config(&cfg),
             ..Default::default()
         }));
         let frame_box = Arc::new(Mutex::new(WallpaperFrame::default()));
@@ -902,6 +1281,7 @@ impl WallpaperManager {
         let seq_bg = Arc::clone(&frame_seq);
         let running_bg = Arc::clone(&running);
         let wake_bg = Arc::clone(&wake);
+        let art_bg = Arc::clone(&artwork);
 
         let handle = thread::Builder::new()
             .name("win-wallpaper-loop".to_string())
@@ -915,6 +1295,7 @@ impl WallpaperManager {
                     seq_bg,
                     running_bg,
                     wake_bg,
+                    art_bg,
                 );
                 #[cfg(not(windows))]
                 {
@@ -926,6 +1307,7 @@ impl WallpaperManager {
                         seq_bg,
                         running_bg,
                         wake_bg,
+                        art_bg,
                     );
                 }
             })
@@ -1031,18 +1413,25 @@ impl Drop for WallpaperManager {
     }
 }
 
-pub fn enumerate_monitors_snapshot(span_all: bool) -> Vec<MonitorInfo> {
+pub fn enumerate_monitors_with_config(cfg: &WallpaperConfig) -> Vec<MonitorInfo> {
     #[cfg(windows)]
     {
         let mut list = win32_impl::enumerate_monitors();
-        compute_monitor_stage_slices(&mut list, span_all);
+        resolve_monitor_layouts(&mut list, cfg);
         list
     }
     #[cfg(not(windows))]
     {
-        let _ = span_all;
+        let _ = cfg;
         Vec::new()
     }
+}
+
+#[allow(dead_code)]
+pub fn enumerate_monitors_snapshot(span_all: bool) -> Vec<MonitorInfo> {
+    let mut cfg = WallpaperConfig::default();
+    cfg.span_all_monitors = span_all;
+    enumerate_monitors_with_config(&cfg)
 }
 
 // ---------------------------------------------------------------------------
@@ -1059,13 +1448,18 @@ mod win32_impl {
         SetLastError, BOOL, COLORREF, ERROR_SUCCESS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
     };
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, EndPaint, EnumDisplayMonitors, GetDC, GetMonitorInfoW, InvalidateRect,
-        MapWindowPoints, MonitorFromWindow, RedrawWindow, ReleaseDC, SetBrushOrgEx,
-        SetStretchBltMode, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
-        HALFTONE, HDC, HMONITOR, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
-        RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, SRCCOPY,
+        BeginPaint, CombineRgn, CreateDCW, CreateRectRgn, DeleteDC, DeleteObject, EndPaint,
+        EnumDisplayDevicesW, EnumDisplayMonitors, GetDC, GetDeviceCaps, GetMonitorInfoW,
+        InvalidateRect, MapWindowPoints, MonitorFromWindow, RedrawWindow, ReleaseDC, SetBrushOrgEx,
+        SetStretchBltMode, SetWindowRgn, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        DIB_RGB_COLORS, DISPLAY_DEVICEW, HALFTONE, HDC, HMONITOR, HORZSIZE, HRGN, MONITORINFOEXW,
+        MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RGN_OR,
+        SRCCOPY, VERTSIZE,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows,
         FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, GetWindow,
@@ -1120,6 +1514,92 @@ mod win32_impl {
         }
     }
 
+    fn read_edid_physical_and_name(device_name_w: &[u16], px_w: i32, px_h: i32) -> (f32, f32, String) {
+        unsafe {
+            let mut dd = DISPLAY_DEVICEW::default();
+            dd.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as u32;
+            // EDD_GET_DEVICE_INTERFACE_NAME = 0x00000001
+            if EnumDisplayDevicesW(PCWSTR(device_name_w.as_ptr()), 0, &mut dd, 1).as_bool() {
+                let id_len = dd.DeviceID.iter().position(|&c| c == 0).unwrap_or(dd.DeviceID.len());
+                let dev_id = String::from_utf16_lossy(&dd.DeviceID[..id_len]);
+                let parts: Vec<&str> = dev_id.split('#').collect();
+                if parts.len() >= 3 {
+                    let subkey = format!(
+                        "SYSTEM\\CurrentControlSet\\Enum\\DISPLAY\\{}\\{}\\Device Parameters",
+                        parts[1], parts[2]
+                    );
+                    let subkey_w = to_wide(&subkey);
+                    let mut hkey = HKEY::default();
+                    if RegOpenKeyExW(
+                        HKEY_LOCAL_MACHINE,
+                        PCWSTR(subkey_w.as_ptr()),
+                        0,
+                        KEY_READ,
+                        &mut hkey,
+                    )
+                    .is_ok()
+                    {
+                        let val_w = to_wide("EDID");
+                        let mut buf = [0u8; 256];
+                        let mut cb = buf.len() as u32;
+                        let q = RegQueryValueExW(
+                            hkey,
+                            PCWSTR(val_w.as_ptr()),
+                            None,
+                            None,
+                            Some(buf.as_mut_ptr()),
+                            Some(&mut cb),
+                        );
+                        let _ = RegCloseKey(hkey);
+                        if q.is_ok() && cb >= 128 && buf[0..8] == [0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00] {
+                            let w_cm = buf[21] as f32;
+                            let h_cm = buf[22] as f32;
+                            let mut friendly = String::new();
+                            for offset in [54usize, 72, 90, 108] {
+                                if offset + 18 <= cb as usize
+                                    && buf[offset] == 0
+                                    && buf[offset + 1] == 0
+                                    && buf[offset + 2] == 0
+                                    && buf[offset + 3] == 0xFC
+                                {
+                                    let raw = &buf[offset + 5..offset + 18];
+                                    let s = String::from_utf8_lossy(raw)
+                                        .trim_matches(|c: char| c == '\n' || c == '\r' || c == '\0' || c.is_whitespace())
+                                        .to_string();
+                                    if !s.is_empty() {
+                                        friendly = s;
+                                        break;
+                                    }
+                                }
+                            }
+                            if w_cm > 1.0 && h_cm > 1.0 {
+                                return (w_cm, h_cm, friendly);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // GDI fallback: HORZSIZE/VERTSIZE in mm
+            let hdc = CreateDCW(
+                PCWSTR(device_name_w.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                None,
+            );
+            if !hdc.0.is_null() {
+                let w_mm = GetDeviceCaps(hdc, HORZSIZE) as f32;
+                let h_mm = GetDeviceCaps(hdc, VERTSIZE) as f32;
+                let _ = DeleteDC(hdc);
+                if w_mm > 20.0 && h_mm > 20.0 {
+                    return (w_mm / 10.0, h_mm / 10.0, String::new());
+                }
+            }
+        }
+        let (fw, fh) = physical_dims_from_diagonal(24.0, px_w, px_h);
+        (fw, fh, String::new())
+    }
+
     unsafe extern "system" fn monitor_enum_proc(
         hmon: HMONITOR,
         _hdc: HDC,
@@ -1139,16 +1619,32 @@ mod win32_impl {
             let name = String::from_utf16_lossy(&raw_name[..nul_pos])
                 .trim_start_matches(r"\\.\")
                 .to_string();
+            let px_w = (r.right - r.left).max(1);
+            let px_h = (r.bottom - r.top).max(1);
             let is_primary = (info.monitorInfo.dwFlags & 1) != 0;
+            let (edid_w, edid_h, mut friendly) =
+                read_edid_physical_and_name(&raw_name[..=nul_pos.min(raw_name.len() - 1)], px_w, px_h);
+            if friendly.is_empty() {
+                friendly = name.clone();
+            }
+            let edid_diag = ((edid_w.hypot(edid_h) / 2.54) * 10.0).round() / 10.0;
             list.push(MonitorInfo {
                 name,
+                friendly_name: friendly,
                 x: r.left,
                 y: r.top,
-                width: r.right - r.left,
-                height: r.bottom - r.top,
+                width: px_w,
+                height: px_h,
                 is_primary,
-                u_start: 0.0,
-                u_end: 1.0,
+                enabled: true,
+                show_album_art: true,
+                edid_width_cm: edid_w,
+                edid_height_cm: edid_h,
+                edid_diagonal_inches: edid_diag,
+                diagonal_inches: edid_diag,
+                phys_width_cm: edid_w,
+                phys_height_cm: edid_h,
+                ..MonitorInfo::default()
             });
         }
         BOOL(1)
@@ -1328,17 +1824,17 @@ mod win32_impl {
         virt_w: i32,
         virt_h: i32,
         span_all: bool,
+        quality: WallpaperQuality,
         monitors: Vec<MonitorInfo>,
-        mon_sig: Vec<(i32, i32, i32, i32, bool)>,
+        enabled_px_sig: Vec<(String, i32, i32, i32, i32, bool)>,
     }
 
     impl ActiveWallpaperWindow {
-        unsafe fn create(span_all: bool) -> Result<(Self, Vec<MonitorInfo>), String> {
+        unsafe fn create(cfg: &WallpaperConfig) -> Result<(Self, Vec<MonitorInfo>), String> {
             let host = locate_desktop_host()?;
             let mut monitors = enumerate_monitors();
-            let (virt_x, virt_y, virt_w, virt_h) =
-                compute_monitor_stage_slices(&mut monitors, span_all);
-            let mon_sig = monitors_geometry_sig(&monitors);
+            let (virt_x, virt_y, virt_w, virt_h) = resolve_monitor_layouts(&mut monitors, cfg);
+            let enabled_px_sig = monitors_enabled_px_sig(&monitors);
 
             let hinst = GetModuleHandleW(PCWSTR::null())
                 .map_err(|e| format!("GetModuleHandle Fehler: {}", e))?;
@@ -1421,20 +1917,55 @@ mod win32_impl {
                 virt_y,
                 virt_w,
                 virt_h,
-                span_all,
+                span_all: cfg.span_all_monitors,
+                quality: cfg.quality,
                 monitors: monitors.clone(),
-                mon_sig,
+                enabled_px_sig,
             };
 
             if let Err(e) = win.apply_position(true) {
                 let _ = DestroyWindow(win.hwnd);
                 return Err(e);
             }
+            win.apply_enabled_monitor_region();
 
-            // Initialize full-resolution hardware-accelerated D3D11 HLSL shader renderer;
+            // Initialize full-resolution hardware-accelerated D3D11 HLSL shader renderer (up to 5K!);
             // automatically falls back to GDI CPU renderer if no hardware D3D11 device is available.
-            win.gpu = crate::wallpaper_gpu::D3d11WallpaperRenderer::create(hwnd, virt_w, virt_h).ok();
+            win.gpu =
+                crate::wallpaper_gpu::D3d11WallpaperRenderer::create(hwnd, virt_w, virt_h, cfg.quality)
+                    .ok();
             Ok((win, monitors))
+        }
+
+        /// Masks out disabled monitors via `SetWindowRgn` so disabled screens show the native OS wallpaper.
+        unsafe fn apply_enabled_monitor_region(&self) {
+            let combined: HRGN = CreateRectRgn(0, 0, 0, 0);
+            if combined.0.is_null() {
+                return;
+            }
+            let mut count = 0usize;
+            for m in self.monitors.iter().filter(|m| m.enabled) {
+                let rx0 = m.x - self.virt_x;
+                let ry0 = m.y - self.virt_y;
+                let rx1 = rx0 + m.width;
+                let ry1 = ry0 + m.height;
+                let rgn = CreateRectRgn(rx0, ry0, rx1, ry1);
+                if !rgn.0.is_null() {
+                    let _ = CombineRgn(combined, combined, rgn, RGN_OR);
+                    let _ = DeleteObject(rgn);
+                    count += 1;
+                }
+            }
+            if count == 0 {
+                let full = CreateRectRgn(0, 0, self.virt_w, self.virt_h);
+                if !full.0.is_null() {
+                    let _ = CombineRgn(combined, combined, full, RGN_OR);
+                    let _ = DeleteObject(full);
+                }
+            }
+            if SetWindowRgn(self.hwnd, combined, true) == 0 {
+                let _ = DeleteObject(combined);
+            }
         }
 
         unsafe fn apply_position(&mut self, show: bool) -> Result<(), String> {
@@ -1556,17 +2087,26 @@ mod win32_impl {
         }
 
         unsafe fn render_frame(
-            &self,
+            &mut self,
             frame: &WallpaperFrame,
             cfg: &WallpaperConfig,
             continuous_phase: f32,
             oled: OledMotion,
+            artwork: Option<&DecodedArtwork>,
             scratch: &mut WallpaperScratch,
             pixel_buf: &mut Vec<u8>,
         ) -> bool {
             let virt_rect = (self.virt_x, self.virt_y, self.virt_w, self.virt_h);
-            if let Some(ref gpu) = self.gpu {
-                return gpu.render(frame, cfg, continuous_phase, oled, virt_rect, &self.monitors);
+            if let Some(ref mut gpu) = self.gpu {
+                return gpu.render(
+                    frame,
+                    cfg,
+                    continuous_phase,
+                    oled,
+                    virt_rect,
+                    &self.monitors,
+                    artwork,
+                );
             }
             let (bw, bh) = compute_buffer_dims(self.virt_w, self.virt_h);
             render_wallpaper_buffer(
@@ -1631,6 +2171,7 @@ mod win32_impl {
         frame_seq_shared: Arc<AtomicU64>,
         running: Arc<AtomicBool>,
         wake: Arc<(Mutex<bool>, Condvar)>,
+        artwork_mgr: Arc<crate::artwork::ArtworkManager>,
     ) {
         let mut active_win: Option<ActiveWallpaperWindow> = None;
         let mut pixel_buf: Vec<u8> = Vec::new();
@@ -1656,6 +2197,7 @@ mod win32_impl {
         let mut was_disabled = false;
         let mut last_rendered_frame_seq: u64 = u64::MAX;
         let mut last_rendered_cfg_seq: u64 = u64::MAX;
+        let mut last_rendered_art_seq: u64 = 0;
         let mut continuous_phase: f32 = 0.0;
         let mut last_tick = Instant::now();
 
@@ -1687,7 +2229,7 @@ mod win32_impl {
                 {
                     last_idle_mon_check = Instant::now();
                     last_rendered_cfg_seq = cur_cfg_seq;
-                    let monitors = enumerate_monitors_snapshot(cfg.span_all_monitors);
+                    let monitors = enumerate_monitors_with_config(&cfg);
                     let mut st = status_shared.lock().unwrap_or_else(|e| e.into_inner());
                     st.enabled = false;
                     st.active = false;
@@ -1713,11 +2255,26 @@ mod win32_impl {
             }
             was_disabled = false;
 
-            // Periodically verify Explorer host health, Z-order, AND monitor hotplug/resolution changes
+            let cfg_changed = cur_cfg_seq != last_rendered_cfg_seq;
+
+            // Update physical monitor coordinates / album opt-in in-place without rebuilding SwapChain,
+            // and check if structural pixel geometry (span/enabled monitors/quality) requires rebuild.
             let mut needs_rebuild = active_win.is_none()
                 || active_win
                     .as_ref()
-                    .is_some_and(|w| w.span_all != cfg.span_all_monitors);
+                    .is_some_and(|w| w.span_all != cfg.span_all_monitors || w.quality != cfg.quality);
+
+            if !needs_rebuild && cfg_changed {
+                if let Some(ref mut win) = active_win {
+                    resolve_monitor_layouts(&mut win.monitors, &cfg);
+                    if monitors_enabled_px_sig(&win.monitors) != win.enabled_px_sig {
+                        needs_rebuild = true;
+                    } else {
+                        let mut st = status_shared.lock().unwrap_or_else(|e| e.into_inner());
+                        st.monitors = win.monitors.clone();
+                    }
+                }
+            }
 
             if !needs_rebuild && last_health_check.elapsed() >= Duration::from_millis(1200) {
                 last_health_check = Instant::now();
@@ -1726,8 +2283,9 @@ mod win32_impl {
                     if !alive {
                         needs_rebuild = true;
                     } else {
-                        let cur_mons = enumerate_monitors();
-                        if monitors_geometry_sig(&cur_mons) != win.mon_sig {
+                        let mut cur_mons = enumerate_monitors();
+                        resolve_monitor_layouts(&mut cur_mons, &cfg);
+                        if monitors_enabled_px_sig(&cur_mons) != win.enabled_px_sig {
                             needs_rebuild = true;
                         }
                     }
@@ -1739,7 +2297,7 @@ mod win32_impl {
                     unsafe { old.destroy_and_restore() };
                 }
                 if last_error_retry.elapsed() >= Duration::from_secs(2) {
-                    match unsafe { ActiveWallpaperWindow::create(cfg.span_all_monitors) } {
+                    match unsafe { ActiveWallpaperWindow::create(&cfg) } {
                         Ok((win, monitors)) => {
                             let mode_suffix = if win.gpu.is_some() { "D3D11 GPU" } else { "GDI" };
                             let mut st = status_shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -1784,7 +2342,7 @@ mod win32_impl {
             // monitors never stay frozen on a blinding mid-flash frame!
             if is_paused_fs && !prev_paused_fs {
                 oled_sleeping_painted = false;
-                if let Some(ref win) = active_win {
+                if let Some(ref mut win) = active_win {
                     let mut dark = WallpaperFrame::default();
                     dark.blackout = true;
                     let oled_dark = OledMotion::compute(0.0, 0.0, cfg.oled_safe);
@@ -1794,6 +2352,7 @@ mod win32_impl {
                             &cfg,
                             continuous_phase,
                             oled_dark,
+                            None,
                             &mut scratch,
                             &mut pixel_buf,
                         )
@@ -1808,16 +2367,18 @@ mod win32_impl {
                 .clamp(0.0, 0.15);
             last_tick = frame_start;
 
+            let cur_art = artwork_mgr.current_decoded();
+            let cur_art_seq = cur_art.as_ref().map(|a| a.seq).unwrap_or(0);
+            let art_changed = cur_art_seq != last_rendered_art_seq;
             let cur_frame_seq = frame_seq_shared.load(Ordering::Acquire);
             let repaint_requested = NEEDS_REPAINT.swap(false, Ordering::AcqRel);
-            let cfg_changed = cur_cfg_seq != last_rendered_cfg_seq;
             let has_new_frame = cur_frame_seq != last_rendered_frame_seq;
             let fade_transitioning = cfg.oled_safe && oled_fade > 0.001 && oled_fade < 0.999;
             let should_step = !is_paused_fs
-                && (has_new_frame || cfg_changed || repaint_requested || fade_transitioning);
+                && (has_new_frame || cfg_changed || art_changed || repaint_requested || fade_transitioning);
 
             let mut gpu_lost = false;
-            if let Some(ref win) = active_win {
+            if let Some(ref mut win) = active_win {
                 if should_step {
                     let frame = frame_shared
                         .lock()
@@ -1867,6 +2428,7 @@ mod win32_impl {
                                     &cfg,
                                     continuous_phase,
                                     oled_dark,
+                                    cur_art.as_ref(),
                                     &mut scratch,
                                     &mut pixel_buf,
                                 )
@@ -1875,6 +2437,7 @@ mod win32_impl {
                                 oled_sleeping_painted = true;
                                 last_rendered_frame_seq = cur_frame_seq;
                                 last_rendered_cfg_seq = cur_cfg_seq;
+                                last_rendered_art_seq = cur_art_seq;
                             } else {
                                 gpu_lost = true;
                             }
@@ -1903,6 +2466,7 @@ mod win32_impl {
                                 &cfg,
                                 continuous_phase,
                                 oled,
+                                cur_art.as_ref(),
                                 &mut scratch,
                                 &mut pixel_buf,
                             )
@@ -1910,6 +2474,7 @@ mod win32_impl {
                         if ok {
                             last_rendered_frame_seq = cur_frame_seq;
                             last_rendered_cfg_seq = cur_cfg_seq;
+                            last_rendered_art_seq = cur_art_seq;
                         } else {
                             gpu_lost = true;
                         }
@@ -1966,8 +2531,7 @@ mod tests {
                 width: 1920,
                 height: 1080,
                 is_primary: false,
-                u_start: 0.0,
-                u_end: 1.0,
+                ..MonitorInfo::default()
             },
             MonitorInfo {
                 name: "DISPLAY1".to_string(),
@@ -1976,8 +2540,7 @@ mod tests {
                 width: 1920,
                 height: 1080,
                 is_primary: true,
-                u_start: 0.0,
-                u_end: 1.0,
+                ..MonitorInfo::default()
             },
         ];
 
@@ -1998,8 +2561,7 @@ mod tests {
             width: 2560,
             height: 1440,
             is_primary: false,
-            u_start: 0.0,
-            u_end: 0.0,
+            ..MonitorInfo::default()
         }];
         let rect = compute_monitor_stage_slices(&mut mons, false);
         assert_eq!(rect, (0, 0, 2560, 1440));
@@ -2064,8 +2626,7 @@ mod tests {
                 width: 3840,
                 height: 2160,
                 is_primary: true,
-                u_start: 0.0,
-                u_end: 0.67,
+                ..MonitorInfo::default()
             },
             MonitorInfo {
                 name: "1080p".to_string(),
@@ -2074,8 +2635,7 @@ mod tests {
                 width: 1920,
                 height: 1080,
                 is_primary: false,
-                u_start: 0.67,
-                u_end: 1.0,
+                ..MonitorInfo::default()
             },
         ];
         let virt = compute_monitor_stage_slices(&mut mons, true);
@@ -2267,5 +2827,95 @@ mod tests {
         assert!((m0.grid_x_shift - m1.grid_x_shift).abs() > 0.2);
         assert!((m0.col_shift - m1.col_shift).abs() > 0.2);
         assert!((m0.seg_shift - m1.seg_shift).abs() > 0.2);
+    }
+
+    #[test]
+    fn physical_layout_aligns_mixed_dpi_27_inch_4k_and_1080p_evenly() {
+        let (w27, h27) = physical_dims_from_diagonal(27.0, 3840, 2160);
+        let mut mons = vec![
+            MonitorInfo {
+                name: "DISPLAY2".to_string(),
+                x: -3840,
+                y: 0,
+                width: 3840,
+                height: 2160,
+                is_primary: false,
+                edid_width_cm: w27,
+                edid_height_cm: h27,
+                edid_diagonal_inches: 27.0,
+                ..MonitorInfo::default()
+            },
+            MonitorInfo {
+                name: "DISPLAY1".to_string(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                is_primary: true,
+                edid_width_cm: w27,
+                edid_height_cm: h27,
+                edid_diagonal_inches: 27.0,
+                ..MonitorInfo::default()
+            },
+        ];
+        let mut cfg = WallpaperConfig::default();
+        cfg.use_physical_layout = true;
+        resolve_monitor_layouts(&mut mons, &cfg);
+
+        assert!((mons[0].phys_width_cm - mons[1].phys_width_cm).abs() < 0.05);
+        assert!((mons[0].stage_u0 - 0.0).abs() < 1e-3);
+        assert!((mons[0].stage_u1 - 0.5).abs() < 1e-3);
+        assert!((mons[1].stage_u0 - 0.5).abs() < 1e-3);
+        assert!((mons[1].stage_u1 - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn disabled_monitor_is_excluded_from_virtual_box_and_auto_arrange_snaps_edges() {
+        let mut mons = vec![
+            MonitorInfo {
+                name: "DISPLAY2".to_string(),
+                x: -1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                is_primary: false,
+                edid_width_cm: 53.0,
+                edid_height_cm: 30.0,
+                ..MonitorInfo::default()
+            },
+            MonitorInfo {
+                name: "DISPLAY1".to_string(),
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                is_primary: true,
+                edid_width_cm: 60.0,
+                edid_height_cm: 34.0,
+                ..MonitorInfo::default()
+            },
+        ];
+        let mut cfg = WallpaperConfig::default();
+        cfg.monitor_layouts.insert(
+            "DISPLAY2".to_string(),
+            MonitorPlacement {
+                enabled: false,
+                ..Default::default()
+            },
+        );
+        let rect = resolve_monitor_layouts(&mut mons, &cfg);
+        assert_eq!(rect, (0, 0, 2560, 1440));
+        assert!(!mons[0].enabled);
+        assert!(mons[1].enabled);
+        assert_eq!(mons[0].stage_u1, 0.0);
+        assert_eq!(mons[1].stage_u0, 0.0);
+        assert_eq!(mons[1].stage_u1, 1.0);
+
+        let arranged = auto_arrange_monitors_layout(&mons, &cfg.monitor_layouts);
+        let p2 = &arranged["DISPLAY2"];
+        let p1 = &arranged["DISPLAY1"];
+        assert!((p2.phys_x_cm - 0.0).abs() < 0.05);
+        assert!((p1.phys_x_cm - 53.0).abs() < 0.05);
+        assert!(!p2.enabled);
     }
 }

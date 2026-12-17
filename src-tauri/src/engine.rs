@@ -1,6 +1,6 @@
 use crate::auto_mode::{
-    effective_rave_drive, smooth_calm_factor, AutoAnalysisState, AutoConfig, AutoStyle,
-    MusicalPhase,
+    effective_rave_drive, effective_smoothness, smooth_calm_factor, AutoAnalysisState, AutoConfig,
+    AutoStyle, MusicalPhase,
 };
 use crate::devices::{DeviceRole, MotionMode, RoleColorMode, RoleProfile, StageDevice};
 use crate::show::Show;
@@ -1150,8 +1150,9 @@ fn render_auto_mode(
         .unwrap_or(0.0);
 
     // Smooth-song / ballad attenuation (`0.0` on Techno/EDM, `1.0` on ballads like "No Time To Die")
+    let eff_smooth = effective_smoothness(auto, cfg);
     let calm = if cfg.adaptive_smooth && cfg.style != AutoStyle::Ambient {
-        smooth_calm_factor(auto.smoothness)
+        smooth_calm_factor(eff_smooth)
     } else {
         0.0
     };

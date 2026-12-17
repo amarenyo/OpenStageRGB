@@ -1,6 +1,8 @@
+use crate::artwork::{ArtworkManager, ArtworkRequest};
 use crate::audio::AudioClock;
 use crate::auto_mode::{
-    effective_rave_drive, smooth_calm_factor, AutoAnalysisState, AutoStyle, MusicalPhase,
+    effective_rave_drive, effective_smoothness, smooth_calm_factor, AutoAnalysisState, AutoStyle,
+    MusicalPhase,
 };
 use crate::devices::{downsample_preview, DeviceTelemetry, StageDevice};
 use crate::engine::{render_device_zones, render_zones};
@@ -182,6 +184,7 @@ impl GoveeRunner {
         gsmtc_clock: Arc<Mutex<GsmtcClock>>,
         auto_state: Arc<Mutex<AutoAnalysisState>>,
         wallpaper: Arc<WallpaperManager>,
+        artwork: Arc<ArtworkManager>,
         on_preview: F,
         on_auto_show_loaded: S,
     ) -> Self
@@ -212,6 +215,7 @@ impl GoveeRunner {
                     gsmtc_clock,
                     auto_state,
                     wallpaper,
+                    artwork,
                     beat_seq_bg,
                     running_bg,
                     on_preview,
@@ -257,6 +261,7 @@ fn render_and_send_loop<F, S>(
     gsmtc_clock: Arc<Mutex<GsmtcClock>>,
     auto_state_shared: Arc<Mutex<AutoAnalysisState>>,
     wallpaper: Arc<WallpaperManager>,
+    artwork: Arc<ArtworkManager>,
     beat_seq: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
     on_preview: F,
@@ -275,6 +280,7 @@ fn render_and_send_loop<F, S>(
     let mut last_seen_drop_at: Option<Instant> = None;
     let mut last_palette_shift_at: Option<Instant> = None;
     let mut last_rave_phrase_shift_kick: u64 = 0;
+    let mut last_artwork_key = String::new();
 
     // Reusable 64-zone virtual full-stage fixture used to drive the multi-monitor desktop wallpaper
     let mut wp_stage_dev = StageDevice::primary_default();
@@ -464,7 +470,10 @@ fn render_and_send_loop<F, S>(
                     let calm = if guard.auto_config.style == AutoStyle::Ambient {
                         1.0
                     } else if guard.auto_config.adaptive_smooth {
-                        smooth_calm_factor(auto_snap_decayed.smoothness)
+                        smooth_calm_factor(effective_smoothness(
+                            &auto_snap_decayed,
+                            &guard.auto_config,
+                        ))
                     } else {
                         0.0
                     };
@@ -707,7 +716,9 @@ fn render_and_send_loop<F, S>(
 
                 let wp_smoothness = match auto_opt {
                     Some(_) if guard.auto_config.style == AutoStyle::Ambient => 1.0,
-                    Some(a) if guard.auto_config.adaptive_smooth => a.smoothness.clamp(0.0, 1.0),
+                    Some(a) if guard.auto_config.adaptive_smooth => {
+                        effective_smoothness(a, &guard.auto_config)
+                    }
                     _ => 0.0,
                 };
                 let wp_rave = auto_opt
@@ -777,6 +788,92 @@ fn render_and_send_loop<F, S>(
 
         if let Some(wp_frame) = wallpaper_frame_opt {
             wallpaper.push_frame(wp_frame);
+        }
+
+        // Resolve Album Cover artwork whenever active local audio show or GSMTC media changes
+        let art_candidate: Option<(String, String, String, String, Option<String>)> = {
+            if let Ok(guard) = shared.0.try_lock() {
+                if guard.playback_source == PlaybackSource::LocalAudio {
+                    guard.active_show.as_ref().map(|s| {
+                        let key = format!(
+                            "local|{}|{}|{}",
+                            s.title,
+                            s.artist,
+                            s.audio_path.as_deref().unwrap_or("")
+                        );
+                        (
+                            key,
+                            s.title.clone(),
+                            s.artist.clone(),
+                            String::new(),
+                            s.audio_path.clone(),
+                        )
+                    })
+                } else if has_media && !media_snap.title.trim().is_empty() {
+                    let show_audio = guard
+                        .active_show
+                        .as_ref()
+                        .filter(|s| {
+                            s.title.eq_ignore_ascii_case(&media_snap.title)
+                                || guard.last_matched_show_id.as_deref() == Some(s.id.as_str())
+                        })
+                        .and_then(|s| s.audio_path.clone());
+                    let key = format!(
+                        "smtc|{}|{}|{}|{}",
+                        media_snap.title,
+                        media_snap.artist,
+                        media_snap.album,
+                        show_audio.as_deref().unwrap_or("")
+                    );
+                    Some((
+                        key,
+                        media_snap.title.clone(),
+                        media_snap.artist.clone(),
+                        media_snap.album.clone(),
+                        show_audio,
+                    ))
+                } else if let Some(s) = guard
+                    .active_show
+                    .as_ref()
+                    .filter(|s| s.audio_path.as_deref().is_some_and(|p| !p.is_empty()))
+                {
+                    let key = format!(
+                        "show|{}|{}|{}",
+                        s.title,
+                        s.artist,
+                        s.audio_path.as_deref().unwrap_or("")
+                    );
+                    Some((
+                        key,
+                        s.title.clone(),
+                        s.artist.clone(),
+                        String::new(),
+                        s.audio_path.clone(),
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((key, title, artist, album, audio_path)) = art_candidate {
+            if key != last_artwork_key {
+                last_artwork_key = key.clone();
+                let smtc_thumbnail = gsmtc_clock
+                    .lock()
+                    .ok()
+                    .and_then(|gc| gc.thumbnail_bytes.clone());
+                artwork.request_track(ArtworkRequest {
+                    track_key: key,
+                    title,
+                    artist,
+                    album,
+                    audio_path,
+                    smtc_thumbnail,
+                    force_refresh: false,
+                });
+            }
         }
 
         if let Some(ref loaded_show) = auto_loaded_show_to_emit {

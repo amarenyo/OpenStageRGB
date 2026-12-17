@@ -1,3 +1,4 @@
+mod artwork;
 mod audio;
 mod auto_mode;
 mod devices;
@@ -12,8 +13,9 @@ mod state;
 mod wallpaper;
 mod wallpaper_gpu;
 
+use artwork::{ArtworkManager, ArtworkRequest, ArtworkStatus};
 use audio::{analyze_audio_file, AudioPlayer};
-use auto_mode::{AutoAudioCapture, AutoConfig};
+use auto_mode::{AutoAudioCapture, AutoConfig, AutoConfigStore};
 use devices::{DeviceRole, DeviceStore, OpenRgbControllerInfo, RoleProfile, StageDevice};
 use drivers::discover_openrgb_controllers;
 use govee::{discover_devices, GoveeRunner};
@@ -26,7 +28,10 @@ use state::{
     BaseScene, ConsoleState, DeviceConfig, DiscoveredDevice, GsmtcFallback, LiveCue, Palette,
     PlaybackSource, TelemetrySnapshot, PALETTES,
 };
-use wallpaper::{WallpaperConfig, WallpaperManager, WallpaperStatus, WallpaperStore};
+use wallpaper::{
+    auto_arrange_monitors_layout, enumerate_monitors_with_config, WallpaperConfig,
+    WallpaperManager, WallpaperStatus, WallpaperStore,
+};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -39,9 +44,11 @@ struct AppRuntime {
     gsmtc: Arc<GsmtcWatcher>,
     auto_capture: Arc<AutoAudioCapture>,
     wallpaper: Arc<WallpaperManager>,
+    artwork: Arc<ArtworkManager>,
     store: Arc<ShowStore>,
     device_store: Arc<DeviceStore>,
     wallpaper_store: Arc<WallpaperStore>,
+    auto_store: Arc<AutoConfigStore>,
     setup_store: Arc<SetupStore>,
 }
 
@@ -1460,20 +1467,12 @@ fn get_auto_config(runtime: State<'_, AppRuntime>) -> AutoConfig {
 }
 
 #[tauri::command]
-fn update_auto_config(runtime: State<'_, AppRuntime>, config: AutoConfig) -> AutoConfig {
-    let clean = AutoConfig {
-        enabled: config.enabled,
-        style: config.style,
-        sensitivity: if config.sensitivity.is_finite() {
-            config.sensitivity.clamp(0.4, 2.2)
-        } else {
-            1.0
-        },
-        auto_color_shift: config.auto_color_shift,
-        strobe_on_drops: config.strobe_on_drops,
-        adaptive_smooth: config.adaptive_smooth,
-    };
-    {
+async fn update_auto_config(
+    runtime: State<'_, AppRuntime>,
+    config: AutoConfig,
+) -> Result<AutoConfig, String> {
+    let clean = config.sanitized();
+    let seq = {
         let mut guard = runtime
             .runner
             .state
@@ -1482,15 +1481,21 @@ fn update_auto_config(runtime: State<'_, AppRuntime>, config: AutoConfig) -> Aut
             .unwrap_or_else(|e| e.into_inner());
         guard.auto_config = clean.clone();
         guard.bump();
-    }
+        runtime.auto_store.next_save_seq()
+    };
     runtime.auto_capture.update_config(clean.clone());
     runtime.runner.notify_immediate();
-    clean
+    let store = Arc::clone(&runtime.auto_store);
+    let to_save = clean.clone();
+    tauri::async_runtime::spawn_blocking(move || store.save_versioned(seq, &to_save))
+        .await
+        .map_err(|e| format!("Auto-Config Speicherfehler: {}", e))??;
+    Ok(clean)
 }
 
 #[tauri::command]
-fn toggle_auto_mode(runtime: State<'_, AppRuntime>) -> AutoConfig {
-    let updated = {
+async fn toggle_auto_mode(runtime: State<'_, AppRuntime>) -> Result<AutoConfig, String> {
+    let (updated, seq) = {
         let mut guard = runtime
             .runner
             .state
@@ -1499,11 +1504,16 @@ fn toggle_auto_mode(runtime: State<'_, AppRuntime>) -> AutoConfig {
             .unwrap_or_else(|e| e.into_inner());
         guard.auto_config.enabled = !guard.auto_config.enabled;
         guard.bump();
-        guard.auto_config.clone()
+        (guard.auto_config.clone(), runtime.auto_store.next_save_seq())
     };
     runtime.auto_capture.update_config(updated.clone());
     runtime.runner.notify_immediate();
-    updated
+    let store = Arc::clone(&runtime.auto_store);
+    let to_save = updated.clone();
+    tauri::async_runtime::spawn_blocking(move || store.save_versioned(seq, &to_save))
+        .await
+        .map_err(|e| format!("Auto-Config Speicherfehler: {}", e))??;
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -1712,6 +1722,105 @@ async fn toggle_wallpaper(runtime: State<'_, AppRuntime>) -> Result<WallpaperCon
     Ok(updated)
 }
 
+#[tauri::command]
+fn get_artwork_status(runtime: State<'_, AppRuntime>) -> ArtworkStatus {
+    runtime.artwork.get_status()
+}
+
+#[tauri::command]
+fn refresh_artwork(runtime: State<'_, AppRuntime>) -> ArtworkStatus {
+    let (title, artist, album, audio_path) = {
+        let guard = runtime
+            .runner
+            .state
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !guard.last_media_snapshot.title.trim().is_empty()
+            && guard.playback_source != PlaybackSource::LocalAudio
+        {
+            let show_audio = guard
+                .active_show
+                .as_ref()
+                .and_then(|s| s.audio_path.clone());
+            (
+                guard.last_media_snapshot.title.clone(),
+                guard.last_media_snapshot.artist.clone(),
+                guard.last_media_snapshot.album.clone(),
+                show_audio,
+            )
+        } else if let Some(ref s) = guard.active_show {
+            (
+                s.title.clone(),
+                s.artist.clone(),
+                String::new(),
+                s.audio_path.clone(),
+            )
+        } else {
+            (
+                guard.last_media_snapshot.title.clone(),
+                guard.last_media_snapshot.artist.clone(),
+                guard.last_media_snapshot.album.clone(),
+                None,
+            )
+        }
+    };
+    if !title.trim().is_empty() {
+        let smtc_thumbnail = runtime
+            .gsmtc
+            .clock
+            .lock()
+            .ok()
+            .and_then(|gc| gc.thumbnail_bytes.clone());
+        let track_key = format!("manual|{}|{}|{}", title, artist, album);
+        runtime.artwork.request_track(ArtworkRequest {
+            track_key,
+            title,
+            artist,
+            album,
+            audio_path,
+            smtc_thumbnail,
+            force_refresh: true,
+        });
+    }
+    runtime.artwork.get_status()
+}
+
+#[tauri::command]
+async fn auto_arrange_monitors(runtime: State<'_, AppRuntime>) -> Result<WallpaperConfig, String> {
+    let mut cfg = runtime.wallpaper.get_config();
+    let mons = enumerate_monitors_with_config(&cfg);
+    cfg.monitor_layouts = auto_arrange_monitors_layout(&mons, &cfg.monitor_layouts);
+    cfg.use_physical_layout = true;
+    let (updated, seq) = runtime
+        .wallpaper
+        .update_config_versioned(cfg, &runtime.wallpaper_store);
+    let wp_store = Arc::clone(&runtime.wallpaper_store);
+    let to_save = updated.clone();
+    tauri::async_runtime::spawn_blocking(move || wp_store.save_versioned(seq, &to_save))
+        .await
+        .map_err(|e| format!("Wallpaper-Speicherfehler: {}", e))??;
+    runtime.runner.notify_immediate();
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn reset_monitor_layout(runtime: State<'_, AppRuntime>) -> Result<WallpaperConfig, String> {
+    let mut cfg = runtime.wallpaper.get_config();
+    cfg.monitor_layouts.clear();
+    cfg.use_physical_layout = true;
+    let (updated, seq) = runtime
+        .wallpaper
+        .update_config_versioned(cfg, &runtime.wallpaper_store);
+    let wp_store = Arc::clone(&runtime.wallpaper_store);
+    let to_save = updated.clone();
+    tauri::async_runtime::spawn_blocking(move || wp_store.save_versioned(seq, &to_save))
+        .await
+        .map_err(|e| format!("Wallpaper-Speicherfehler: {}", e))??;
+    runtime.runner.notify_immediate();
+    Ok(updated)
+}
+
 // ---------------------------------------------------------------------------
 // First-Run Setup & Companion Installer (OpenRGB + PawnIO)
 // ---------------------------------------------------------------------------
@@ -1758,9 +1867,25 @@ pub fn run() {
             let device_store = Arc::new(DeviceStore::new(DeviceStore::default_path()));
             let initial_devices = device_store.load_all();
             let wallpaper_store = Arc::new(WallpaperStore::new(WallpaperStore::default_path()));
+            let auto_store = Arc::new(AutoConfigStore::new(AutoConfigStore::default_path()));
             let setup_store = Arc::new(SetupStore::new(SetupStore::default_path()));
             let initial_wp_cfg = wallpaper_store.load();
-            let wallpaper = Arc::new(WallpaperManager::start(initial_wp_cfg));
+            let initial_auto_cfg = auto_store.load();
+
+            let app_handle_art = app.handle().clone();
+            let art_slot: Arc<OnceLock<Arc<ArtworkManager>>> = Arc::new(OnceLock::new());
+            let slot_art = Arc::clone(&art_slot);
+            let artwork = Arc::new(ArtworkManager::start(move || {
+                if let Some(mgr) = slot_art.get() {
+                    let _ = app_handle_art.emit("console://artwork-updated", mgr.get_status());
+                }
+            }));
+            let _ = art_slot.set(Arc::clone(&artwork));
+
+            let wallpaper = Arc::new(WallpaperManager::start(
+                initial_wp_cfg,
+                Arc::clone(&artwork),
+            ));
             let audio = Arc::new(AudioPlayer::start());
 
             let app_handle_preview = app.handle().clone();
@@ -1780,6 +1905,7 @@ pub fn run() {
                     runner.notify_beat();
                 }
             }));
+            auto_capture.update_config(initial_auto_cfg.clone());
 
             let runner = Arc::new(GoveeRunner::start(
                 initial_shows,
@@ -1788,6 +1914,7 @@ pub fn run() {
                 Arc::clone(&gsmtc.clock),
                 Arc::clone(&auto_capture.state),
                 Arc::clone(&wallpaper),
+                Arc::clone(&artwork),
                 move |snapshot| {
                     let _ = app_handle_preview.emit("console://frame", snapshot);
                 },
@@ -1795,6 +1922,11 @@ pub fn run() {
                     let _ = app_handle_auto.emit("console://show-updated", loaded_show);
                 },
             ));
+            {
+                let mut g = runner.state.0.lock().unwrap_or_else(|e| e.into_inner());
+                g.auto_config = initial_auto_cfg;
+                g.bump();
+            }
 
             let _ = runner_slot.set(Arc::clone(&runner));
 
@@ -1803,10 +1935,12 @@ pub fn run() {
             let shutdown_gsmtc = Arc::clone(&gsmtc);
             let shutdown_auto = Arc::clone(&auto_capture);
             let shutdown_wp = Arc::clone(&wallpaper);
+            let shutdown_art = Arc::clone(&artwork);
             if let Some(window) = app.get_webview_window("main") {
                 window.on_window_event(move |event| {
                     if let WindowEvent::CloseRequested { .. } = event {
                         shutdown_wp.shutdown();
+                        shutdown_art.shutdown();
                         shutdown_auto.shutdown();
                         shutdown_gsmtc.shutdown();
                         shutdown_audio.shutdown();
@@ -1821,9 +1955,11 @@ pub fn run() {
                 gsmtc,
                 auto_capture,
                 wallpaper,
+                artwork,
                 store,
                 device_store,
                 wallpaper_store,
+                auto_store,
                 setup_store,
             });
             Ok(())
@@ -1879,6 +2015,10 @@ pub fn run() {
             get_wallpaper_status,
             update_wallpaper_config,
             toggle_wallpaper,
+            get_artwork_status,
+            refresh_artwork,
+            auto_arrange_monitors,
+            reset_monitor_layout,
             get_setup_status,
             complete_first_run_setup,
             install_companion_app,

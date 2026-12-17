@@ -158,19 +158,43 @@ class TimelineEditor {
     return { rulerTop, waveTop, sceneTop, cueTop, cueH };
   }
 
-  _cueColor(cue) {
+  _readTheme() {
+    const cs = getComputedStyle(document.documentElement);
+    const tok = (name, fallback) => cs.getPropertyValue(name).trim() || fallback;
+    return {
+      well: tok("--surface-well", "#090b0e"),
+      panel: tok("--surface-panel", "#15181e"),
+      control: tok("--surface-control", "#1d222b"),
+      borderSubtle: tok("--border-subtle", "#2f3746"),
+      borderStrong: tok("--border-strong", "#6f7d96"),
+      textBright: tok("--text-bright", "#ffffff"),
+      textPrimary: tok("--text-primary", "#eef1f6"),
+      textMuted: tok("--text-muted", "#a7b1c2"),
+      accentPrimary: tok("--accent-primary", "#f5a623"),
+      accentSecondary: tok("--accent-secondary", "#38d9f5"),
+      accentSecondaryTint: tok("--accent-secondary-tint", "rgba(56, 217, 245, 0.14)"),
+      danger: tok("--status-danger", "#ff6b7d"),
+      overdrive: tok("--status-overdrive", "#ff7b47"),
+      success: tok("--status-success", "#2ee59d"),
+      roleWash: tok("--role-wash", "#6cb4ff"),
+      fontSans: tok("--font-sans", "'Segoe UI', sans-serif"),
+      fontMono: tok("--font-mono", "'Cascadia Mono', Consolas, monospace"),
+    };
+  }
+
+  _cueColor(cue, t = this._readTheme()) {
     switch (cue) {
-      case "flash": return "#ffffff";
-      case "drop": return "#00d4ff";
-      case "strobe": return "#38b6ff";
-      case "blackout": return "#ff3b5c";
-      case "buildup": return "#ffb020";
-      case "left-hit": return "#ff2e93";
-      case "right-hit": return "#ff66c4";
+      case "flash": return t.textBright;
+      case "drop": return t.accentSecondary;
+      case "strobe": return t.roleWash;
+      case "blackout": return t.danger;
+      case "buildup": return t.accentPrimary;
+      case "left-hit": return t.overdrive;
+      case "right-hit": return t.accentPrimary;
       case "sweep-left":
-      case "sweep-right": return "#9d6bff";
-      case "glitch": return "#00e599";
-      default: return "#9ab0d9";
+      case "sweep-right": return t.roleWash;
+      case "glitch": return t.success;
+      default: return t.textMuted;
     }
   }
 
@@ -381,6 +405,29 @@ class TimelineEditor {
       }
     });
 
+    // Keyboard seeking on focused timeline canvas
+    this.canvas.addEventListener("keydown", (e) => {
+      if (!this.show) return;
+      const dur = this.getDurationMs();
+      const step = e.shiftKey ? 5000 : 1000;
+      let nextMs = null;
+      if (e.key === "ArrowLeft") {
+        nextMs = Math.max(0, this.positionMs - step);
+      } else if (e.key === "ArrowRight") {
+        nextMs = Math.min(dur, this.positionMs + step);
+      } else if (e.key === "Home") {
+        nextMs = 0;
+      } else if (e.key === "End") {
+        nextMs = dur;
+      }
+      if (nextMs !== null) {
+        e.preventDefault();
+        this.positionMs = nextMs;
+        this.cb.onSeek?.(nextMs);
+        this.render();
+      }
+    });
+
     // Ctrl + Wheel zoom anchored to mouse cursor
     this.scroll.addEventListener(
       "wheel",
@@ -404,19 +451,20 @@ class TimelineEditor {
     const h = this.cssHeight;
     if (!w || !h) return;
 
+    const t = this._readTheme();
     const { waveTop, sceneTop, cueTop, cueH } = this._laneBounds();
 
-    ctx.fillStyle = "#060910";
+    ctx.fillStyle = t.well;
     ctx.fillRect(0, 0, w, h);
 
-    ctx.fillStyle = "#0c1220";
+    ctx.fillStyle = t.panel;
     ctx.fillRect(0, 0, w, this.RULER_H);
-    ctx.fillStyle = "#080d18";
+    ctx.fillStyle = t.control;
     ctx.fillRect(0, sceneTop, w, this.SCENE_H);
-    ctx.fillStyle = "#060a13";
+    ctx.fillStyle = t.well;
     ctx.fillRect(0, cueTop, w, cueH);
 
-    ctx.strokeStyle = "#1b2640";
+    ctx.strokeStyle = t.borderSubtle;
     ctx.lineWidth = 1;
     [waveTop, sceneTop, cueTop].forEach((y) => {
       ctx.beginPath();
@@ -426,8 +474,8 @@ class TimelineEditor {
     });
 
     if (!this.show) {
-      ctx.fillStyle = "#627399";
-      ctx.font = "13px 'Segoe UI', sans-serif";
+      ctx.fillStyle = t.textMuted;
+      ctx.font = `13px ${t.fontSans}`;
       ctx.textAlign = "center";
       ctx.fillText(
         "Ziehe eine MP3 / FLAC hierher oder wähle links eine Show aus",
@@ -442,41 +490,41 @@ class TimelineEditor {
 
     // 1. Time grid & ruler ticks
     const stepMs = this._pickTickStep(durMs, w);
-    ctx.font = "10px 'Cascadia Code', Consolas, monospace";
-    for (let t = 0; t <= durMs; t += stepMs) {
-      const x = this.msToX(t);
-      ctx.strokeStyle = "rgba(40, 56, 92, 0.45)";
+    ctx.font = `10px ${t.fontMono}`;
+    for (let time = 0; time <= durMs; time += stepMs) {
+      const x = this.msToX(time);
+      ctx.strokeStyle = t.borderSubtle;
       ctx.beginPath();
       ctx.moveTo(x + 0.5, this.RULER_H);
       ctx.lineTo(x + 0.5, h);
       ctx.stroke();
 
-      ctx.strokeStyle = "#3a4d78";
+      ctx.strokeStyle = t.borderStrong;
       ctx.beginPath();
       ctx.moveTo(x + 0.5, 16);
       ctx.lineTo(x + 0.5, this.RULER_H);
       ctx.stroke();
 
-      ctx.fillStyle = "#8a99bd";
-      ctx.fillText(this._formatTime(t), x + 4, 14);
+      ctx.fillStyle = t.textMuted;
+      ctx.fillText(this._formatTime(time), x + 4, 14);
     }
 
     // Loop highlight
     if (this.loop.enabled && this.loop.endMs > this.loop.startMs) {
       const lx1 = this.msToX(this.loop.startMs);
       const lx2 = this.msToX(this.loop.endMs);
-      ctx.fillStyle = "rgba(0, 212, 255, 0.14)";
+      ctx.fillStyle = t.accentSecondaryTint;
       ctx.fillRect(lx1, 0, lx2 - lx1, h);
-      ctx.fillStyle = "#00d4ff";
+      ctx.fillStyle = t.accentSecondary;
       ctx.fillRect(lx1, 0, lx2 - lx1, 3);
     }
 
     // 2. 3-Band Color Waveform
-    this._drawWaveform(ctx, w, waveTop, this.WAVE_H);
+    this._drawWaveform(ctx, w, waveTop, this.WAVE_H, t);
 
     // Auto-drop suggestion markers
     if (this.show.autoMarkers && this.show.autoMarkers.length > 0) {
-      ctx.fillStyle = "#ffb020";
+      ctx.fillStyle = t.accentPrimary;
       for (const m of this.show.autoMarkers) {
         const mx = this.msToX(m);
         ctx.beginPath();
@@ -494,8 +542,8 @@ class TimelineEditor {
       const x2 = Math.max(x1 + 8, this.msToX(clip.endMs));
       const cw = x2 - x1;
       const pal = this.palettes[clip.paletteIndex % Math.max(1, this.palettes.length)];
-      const c1 = pal ? `rgb(${pal.primary.r},${pal.primary.g},${pal.primary.b})` : "#0088ff";
-      const c2 = pal ? `rgb(${pal.secondary.r},${pal.secondary.g},${pal.secondary.b})` : "#00d4ff";
+      const c1 = pal ? `rgb(${pal.primary.r},${pal.primary.g},${pal.primary.b})` : t.roleWash;
+      const c2 = pal ? `rgb(${pal.secondary.r},${pal.secondary.g},${pal.secondary.b})` : t.accentSecondary;
 
       const grad = ctx.createLinearGradient(x1, sceneTop, x2, sceneTop);
       grad.addColorStop(0, c1);
@@ -508,7 +556,7 @@ class TimelineEditor {
       ctx.fillRect(x1 + 1, sceneTop + 6, Math.max(4, cw - 2), this.SCENE_H - 12);
       ctx.restore();
 
-      ctx.strokeStyle = isSel ? "#ffffff" : c2;
+      ctx.strokeStyle = isSel ? t.textBright : c2;
       ctx.lineWidth = isSel ? 2 : 1;
       ctx.strokeRect(x1 + 1, sceneTop + 6, Math.max(4, cw - 2), this.SCENE_H - 12);
 
@@ -517,15 +565,15 @@ class TimelineEditor {
         ctx.beginPath();
         ctx.rect(x1 + 4, sceneTop + 6, cw - 8, this.SCENE_H - 12);
         ctx.clip();
-        ctx.fillStyle = "#edf2ff";
-        ctx.font = "600 11px 'Segoe UI', sans-serif";
+        ctx.fillStyle = t.textPrimary;
+        ctx.font = `600 11px ${t.fontSans}`;
         ctx.fillText(
           `${clip.scene.toUpperCase()} • ${pal ? pal.name : "Palette"}`,
           x1 + 7,
           sceneTop + 26
         );
-        ctx.fillStyle = "rgba(237,242,255,0.65)";
-        ctx.font = "10px 'Cascadia Code', Consolas, monospace";
+        ctx.fillStyle = t.textMuted;
+        ctx.font = `10px ${t.fontMono}`;
         ctx.fillText(`${Math.round((clip.dimmer ?? 1) * 100)}%`, x1 + 7, sceneTop + 40);
         ctx.restore();
       }
@@ -537,7 +585,7 @@ class TimelineEditor {
     for (const ev of this.show.cues || []) {
       const x1 = this.msToX(ev.startMs);
       const isOneShot = this._isOneShotCue(ev.cue) || ev.endMs <= ev.startMs + 30;
-      const col = this._cueColor(ev.cue);
+      const col = this._cueColor(ev.cue, t);
       const isSel = this.selected?.kind === "cue" && this.selected.id === ev.id;
 
       if (isOneShot) {
@@ -551,12 +599,12 @@ class TimelineEditor {
         ctx.closePath();
         ctx.fill();
         if (isSel) {
-          ctx.strokeStyle = "#ffffff";
+          ctx.strokeStyle = t.textBright;
           ctx.lineWidth = 2;
           ctx.stroke();
         }
-        ctx.fillStyle = "#edf2ff";
-        ctx.font = "600 9px 'Cascadia Code', Consolas, monospace";
+        ctx.fillStyle = t.textPrimary;
+        ctx.font = `600 9px ${t.fontMono}`;
         ctx.fillText(ev.cue.toUpperCase(), x1 + 10, cy + 3);
       } else {
         const x2 = Math.max(x1 + 10, this.msToX(ev.endMs));
@@ -567,7 +615,7 @@ class TimelineEditor {
         ctx.fillRect(x1, cueTop + cuePadY, cw, cueBarH);
         ctx.restore();
 
-        ctx.strokeStyle = isSel ? "#ffffff" : col;
+        ctx.strokeStyle = isSel ? t.textBright : col;
         ctx.lineWidth = isSel ? 2 : 1.2;
         ctx.strokeRect(x1, cueTop + cuePadY, cw, cueBarH);
 
@@ -576,8 +624,8 @@ class TimelineEditor {
           ctx.beginPath();
           ctx.rect(x1 + 3, cueTop + cuePadY, cw - 6, cueBarH);
           ctx.clip();
-          ctx.fillStyle = "#ffffff";
-          ctx.font = "700 10px 'Cascadia Code', Consolas, monospace";
+          ctx.fillStyle = t.textBright;
+          ctx.font = `700 10px ${t.fontMono}`;
           ctx.fillText(ev.cue.toUpperCase(), x1 + 5, cueTop + cuePadY + cueBarH / 2 + 4);
           ctx.restore();
         }
@@ -585,22 +633,22 @@ class TimelineEditor {
     }
 
     // Track labels
-    ctx.fillStyle = "rgba(138, 153, 189, 0.7)";
-    ctx.font = "700 9px 'Segoe UI', sans-serif";
+    ctx.fillStyle = t.textMuted;
+    ctx.font = `700 9px ${t.fontSans}`;
     ctx.fillText("WAVEFORM", 6, waveTop + 12);
     ctx.fillText("SCENES", 6, sceneTop + 13);
     ctx.fillText("CUES", 6, cueTop + 13);
 
     // 5. Playhead
     const px = this.msToX(this.positionMs);
-    ctx.strokeStyle = "#ff3b5c";
+    ctx.strokeStyle = t.danger;
     ctx.lineWidth = 2;
     ctx.beginPath();
     ctx.moveTo(px, 0);
     ctx.lineTo(px, h);
     ctx.stroke();
 
-    ctx.fillStyle = "#ff3b5c";
+    ctx.fillStyle = t.danger;
     ctx.beginPath();
     ctx.moveTo(px - 6, 0);
     ctx.lineTo(px + 6, 0);
@@ -609,11 +657,11 @@ class TimelineEditor {
     ctx.fill();
   }
 
-  _drawWaveform(ctx, w, top, height) {
+  _drawWaveform(ctx, w, top, height, t = this._readTheme()) {
     const wf = this.show?.waveform;
     if (!wf || !wf.peaksTotal || wf.peaksTotal.length === 0) {
-      ctx.fillStyle = "rgba(138, 153, 189, 0.35)";
-      ctx.font = "11px 'Segoe UI', sans-serif";
+      ctx.fillStyle = t.textMuted;
+      ctx.font = `11px ${t.fontSans}`;
       ctx.fillText(
         "Keine lokale Waveform (YT-Music-Show — nutze REC zum Live-Aufnehmen)",
         16,
@@ -643,7 +691,7 @@ class TimelineEditor {
       ctx.fillRect(x, midY - bh, Math.max(1, barW - 0.3), bh * 2);
     }
 
-    ctx.strokeStyle = "rgba(255,255,255,0.08)";
+    ctx.strokeStyle = t.borderSubtle;
     ctx.beginPath();
     ctx.moveTo(0, midY);
     ctx.lineTo(w, midY);
